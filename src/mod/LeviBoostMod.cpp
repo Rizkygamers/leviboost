@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <dlfcn.h>
 #include <filesystem>
+#include <fstream>
+#include <fmt/format.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,7 +45,7 @@ ActorIsPlayerFn g_actorIsPlayer = nullptr;
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
 std::atomic<bool> g_logStats{false};
-std::atomic<int> g_capBlocks{48};
+std::atomic<int> g_capBlocks{64};
 
 std::atomic<bool> g_cameraValid{false};
 std::atomic<float> g_camX{0.0f};
@@ -60,6 +62,25 @@ std::atomic<bool> g_loggedFirstCull{false};
 std::atomic<bool> g_loggedWorldRender{false};
 
 pl::log::Logger *g_logger = nullptr;
+
+// Tiny append-only log so the mod can be verified from the device without
+// pulling logcat. Only a handful of lines per session are written.
+std::mutex g_logMutex;
+std::string g_logPath;
+
+void logLine(const std::string &line) {
+    if (g_logPath.empty()) return;
+    const std::lock_guard lock(g_logMutex);
+    std::ofstream out(g_logPath, std::ios::app);
+    if (out) out << line << '\n';
+}
+
+std::uint64_t nowMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 
 bool plausiblePointer(std::uintptr_t value) {
     return value > 0x1000 && (value & 0x7) == 0 && value < (1ull << 48);
@@ -138,11 +159,21 @@ bool shouldCull(void *actor) {
     return distanceSquared > cap * cap;
 }
 
-void logStatsIfNeeded(std::uint64_t rendered, std::uint64_t culled) {
-    if (!g_logStats.load(std::memory_order_relaxed) || !g_logger) return;
-    if ((rendered + culled) % 900 != 0) return;
-    g_logger->info("actor render: kept {}, culled {} (distance cap {} blocks)", rendered, culled,
-                   g_capBlocks.load(std::memory_order_relaxed));
+std::atomic<std::uint64_t> g_lastStatsMs{0};
+
+void maybeLogStats() {
+    if (!g_logStats.load(std::memory_order_relaxed)) return;
+
+    const auto now = nowMs();
+    auto last = g_lastStatsMs.load(std::memory_order_relaxed);
+    if (now - last < 5000) return;
+    if (!g_lastStatsMs.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+
+    const auto rendered = g_rendered.load(std::memory_order_relaxed);
+    const auto culled = g_culled.load(std::memory_order_relaxed);
+    const auto cap = g_capBlocks.load(std::memory_order_relaxed);
+    if (g_logger) g_logger->info("actor render: kept {}, culled {} (cap {} blocks)", rendered, culled, cap);
+    logLine(fmt::format("stats: kept={} culled={} cap={}", rendered, culled, cap));
 }
 
 void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
@@ -150,23 +181,31 @@ void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     if (g_origRenderLevel) g_origRenderLevel(levelRenderer, screenContext, view);
     g_worldRenderDepth.fetch_sub(1, std::memory_order_relaxed);
 
-    if (!g_loggedWorldRender.exchange(true) && g_logger)
-        g_logger->info("world render hook is running");
+    if (!g_loggedWorldRender.exchange(true)) {
+        if (g_logger) g_logger->info("world render hook is running");
+        logLine("world render hook running");
+    }
 
     // Read the camera after the world pass: the game has definitely filled it by
     // then, so the next frame starts with a trustworthy position.
     Vec3f camera{};
     if (!readCamera(levelRenderer, camera)) {
-        if (g_cameraValid.exchange(false) && g_logger)
-            g_logger->warn("lost camera position, entity culling paused");
+        if (g_cameraValid.exchange(false)) {
+            if (g_logger) g_logger->warn("lost camera position, entity culling paused");
+            logLine("camera lost, culling paused");
+        }
         return;
     }
 
     g_camX.store(camera.x, std::memory_order_relaxed);
     g_camY.store(camera.y, std::memory_order_relaxed);
     g_camZ.store(camera.z, std::memory_order_relaxed);
-    if (!g_cameraValid.exchange(true) && g_logger)
-        g_logger->info("camera tracking active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y, camera.z);
+    if (!g_cameraValid.exchange(true)) {
+        if (g_logger)
+            g_logger->info("camera tracking active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y,
+                           camera.z);
+        logLine(fmt::format("camera active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y, camera.z));
+    }
 }
 
 void actorRenderDetour(void *self, void *renderContext, void *actor, void *position, void *rotation,
@@ -177,16 +216,18 @@ void actorRenderDetour(void *self, void *renderContext, void *actor, void *posit
                       shouldCull(actor);
 
     if (cull) {
-        const auto culled = g_culled.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (!g_loggedFirstCull.exchange(true) && g_logger)
-            g_logger->info("first entity culled (cap {} blocks)", g_capBlocks.load(std::memory_order_relaxed));
-        logStatsIfNeeded(g_rendered.load(std::memory_order_relaxed), culled);
+        g_culled.fetch_add(1, std::memory_order_relaxed);
+        if (!g_loggedFirstCull.exchange(true)) {
+            const auto cap = g_capBlocks.load(std::memory_order_relaxed);
+            if (g_logger) g_logger->info("first entity culled (cap {} blocks)", cap);
+            logLine(fmt::format("first cull, cap={} blocks", cap));
+        }
+        maybeLogStats();
         return;
     }
 
-    const auto rendered = g_rendered.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (g_logStats.load(std::memory_order_relaxed))
-        logStatsIfNeeded(rendered, g_culled.load(std::memory_order_relaxed));
+    g_rendered.fetch_add(1, std::memory_order_relaxed);
+    maybeLogStats();
     if (g_origActorRender) g_origActorRender(self, renderContext, actor, position, rotation, ignoreLighting);
 }
 
@@ -225,6 +266,11 @@ bool LeviBoostMod::load() {
     }
     mConfig = mConfigFile->value();
 
+    g_logPath = (self.getDataDir() / "leviboost.log").string();
+    logLine(fmt::format("loaded {} {} (enabled={} distance={} cullPlayers={} logStats={})",
+                        self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance,
+                        mConfig.cullPlayers, mConfig.logStats));
+
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
 }
@@ -260,6 +306,11 @@ bool LeviBoostMod::unload() {
     g_cullEnabled.store(false, std::memory_order_relaxed);
     stopWatcher();
     teardown();
+    logLine("unloaded");
+    {
+        const std::lock_guard lock(g_logMutex);
+        g_logPath.clear();
+    }
     g_logger = nullptr;
     mConfigFile.reset();
     return true;
@@ -269,7 +320,7 @@ void LeviBoostMod::publishConfig() {
     g_cullEnabled.store(mConfig.enabled, std::memory_order_relaxed);
     g_cullPlayers.store(mConfig.cullPlayers, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
-    g_capBlocks.store(std::clamp(mConfig.distance, 16, 128), std::memory_order_relaxed);
+    g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
 }
 
 bool LeviBoostMod::tryInstall() {
@@ -302,6 +353,8 @@ bool LeviBoostMod::installHooks() {
     if (!renderLevel || !actorRender) {
         logger.error("Signature scan failed (renderLevel={:#x}, actorRender={:#x})", renderLevel,
                      actorRender);
+        logLine(fmt::format("signature scan failed renderLevel=0x{:x} actorRender=0x{:x}",
+                            renderLevel, actorRender));
         return false;
     }
 
@@ -331,9 +384,12 @@ bool LeviBoostMod::installHooks() {
 
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
-    logger.info("entity distance culling active (cap {} blocks, players {})",
-                g_capBlocks.load(std::memory_order_relaxed),
-                g_cullPlayers.load(std::memory_order_relaxed) ? "included" : "protected");
+    const auto cap = g_capBlocks.load(std::memory_order_relaxed);
+    const bool includePlayers = g_cullPlayers.load(std::memory_order_relaxed);
+    logger.info("entity distance culling active (cap {} blocks, players {})", cap,
+                includePlayers ? "included" : "protected");
+    logLine(fmt::format("hooks installed (cap={} players={})", cap,
+                        includePlayers ? "included" : "protected"));
     return true;
 }
 

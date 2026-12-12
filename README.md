@@ -28,9 +28,9 @@ more FPS and less GPU load without touching textures or shaders.
 | Key | Default | Description |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch |
-| `distance` | `48` | Entities farther than this (blocks) are not rendered. Range 16-128 |
+| `distance` | `64` | Entities farther than this (blocks) are not rendered. Range 16-192 |
 | `cullPlayers` | `false` | Also cull other players |
-| `logStats` | `false` | Log kept/culled counts every few hundred actors |
+| `logStats` | `false` | Log kept/culled counts every 5 seconds |
 
 ## How it works
 
@@ -43,6 +43,22 @@ more FPS and less GPU load without touching textures or shaders.
 
 Both functions are found by AArch64 signatures, so no exported C++ symbols are
 needed (the Android `libminecraftpe.so` is fully stripped).
+
+## Verify it works
+
+The mod writes a few lines to `mods/leviboost/data/leviboost.log` (also visible
+through `logcat`), for example:
+
+```
+loaded LeviBoost 0.1.1 (enabled=true distance=64 cullPlayers=false logStats=false)
+hooks installed (cap=64 players=protected)
+world render hook running
+camera active at 128.0 72.0 -54.0
+first cull, cap=64 blocks
+```
+
+If `hooks installed` never appears, the signature scan failed on your build and
+culling stays off instead of crashing the game.
 
 ## Compatibility
 

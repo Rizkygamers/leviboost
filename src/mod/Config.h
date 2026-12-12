@@ -9,7 +9,7 @@ namespace leviboost {
 struct ModConfig {
     int version = 1;
     bool enabled = true;
-    int distance = 48;
+    int distance = 64;
     bool cullPlayers = false;
     bool logStats = false;
 };
@@ -33,7 +33,7 @@ template <> struct pl::config::Schema<leviboost::ModConfig> {
             return {.title = "Entity Distance",
                     .description = "Entities farther than this many blocks are not rendered.",
                     .minimum = 16,
-                    .maximum = 128};
+                    .maximum = 192};
         if (name == "cullPlayers")
             return {.title = "Cull Players",
                     .description = "Also hide other players beyond the distance. Off by default."};
