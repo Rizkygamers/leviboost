@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 /**
@@ -21,6 +22,14 @@ inline constexpr std::string_view kRenderLevel =
 //                               Actor*, Vec3 const&, Vec2 const&, bool)
 inline constexpr std::string_view kActorRenderDispatcherRender =
     "E6 03 05 2A E5 03 04 AA E4 03 03 AA ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? D1 ? ? ? FD";
+
+// Fallback for ActorRenderDispatcher::render when another mod has already
+// hooked the function and overwritten its entry instructions (the reason the
+// main signature can fail at runtime). These bytes sit 0x64 into the function,
+// far away from any entry patch, and are unique in libminecraftpe.so 1.26.70.3.
+inline constexpr std::string_view kActorRenderDispatcherBody =
+    "A8 83 1E F8 E1 2F 52 95 02 3C 00 13 E0 03 00 91 C1 01 80 52 33 94 E4 94";
+inline constexpr std::uintptr_t kActorRenderDispatcherBodyOffset = 0x64;
 
 // Actor::isPlayer() const
 inline constexpr std::string_view kActorIsPlayer =

@@ -345,10 +345,29 @@ bool LeviBoostMod::installHooks() {
 
     const auto renderLevel =
         pl::memory::resolveSignature(sig::kRenderLevel, sig::kMinecraftLibrary);
-    const auto actorRender =
-        pl::memory::resolveSignature(sig::kActorRenderDispatcherRender, sig::kMinecraftLibrary);
+
+    // Another mod (Arke) hooks this function first and overwrites its entry, so
+    // the entry signature no longer matches at runtime. Prefer bytes inside the
+    // function body (untouched by entry patches) and walk back to the entry.
+    bool actorRenderViaBody = false;
+    auto actorRender =
+        pl::memory::resolveSignature(sig::kActorRenderDispatcherBody, sig::kMinecraftLibrary);
+    if (actorRender > sig::kActorRenderDispatcherBodyOffset) {
+        actorRender -= sig::kActorRenderDispatcherBodyOffset;
+        actorRenderViaBody = true;
+    } else {
+        actorRender =
+            pl::memory::resolveSignature(sig::kActorRenderDispatcherRender, sig::kMinecraftLibrary);
+    }
+
     const auto actorIsPlayer =
         pl::memory::resolveSignature(sig::kActorIsPlayer, sig::kMinecraftLibrary);
+
+    logger.info("signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x}", renderLevel,
+                actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer);
+    logLine(fmt::format("signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x}",
+                        renderLevel, actorRender, actorRenderViaBody ? " (body)" : "",
+                        actorIsPlayer));
 
     if (!renderLevel || !actorRender) {
         logger.error("Signature scan failed (renderLevel={:#x}, actorRender={:#x})", renderLevel,

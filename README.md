@@ -42,7 +42,10 @@ more FPS and less GPU load without touching textures or shaders.
 3. `Actor::isPlayer` is used to keep players visible unless explicitly allowed.
 
 Both functions are found by AArch64 signatures, so no exported C++ symbols are
-needed (the Android `libminecraftpe.so` is fully stripped).
+needed (the Android `libminecraftpe.so` is fully stripped). If another mod has
+already hooked `ActorRenderDispatcher::render`, its entry bytes change; LeviBoost
+then finds the function through a signature in the body instead, and chains with
+the existing hook through the preloader hook manager.
 
 ## Verify it works
 
@@ -50,7 +53,7 @@ The mod writes a few lines to `mods/leviboost/data/leviboost.log` (also visible
 through `logcat`), for example:
 
 ```
-loaded LeviBoost 0.1.1 (enabled=true distance=64 cullPlayers=false logStats=false)
+loaded LeviBoost 0.1.2 (enabled=true distance=64 cullPlayers=false logStats=false)
 hooks installed (cap=64 players=protected)
 world render hook running
 camera active at 128.0 72.0 -54.0
