@@ -1,0 +1,37 @@
+#pragma once
+
+#include <string_view>
+
+/**
+ * AArch64 signature patterns for Minecraft Bedrock 1.26.7x.
+ *
+ * Patterns are copied from the MIT-licensed BedrockTools project and were
+ * verified to resolve uniquely inside the arm64 libminecraftpe.so of
+ * Minecraft Bedrock 1.26.70.3 (230/232 patterns of that set resolved).
+ * "?" bytes are wildcards.
+ */
+namespace leviboost::sig {
+
+// LevelRenderer::render(LevelRenderer*, ScreenContext*, View*)
+inline constexpr std::string_view kRenderLevel =
+    "? ? ? D1 ? ? ? FD ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? A9 ? ? ? F9 ? ? ? A9 "
+    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 57 D0 3B D5 F3 03 00 AA";
+
+// ActorRenderDispatcher::render(ActorRenderDispatcher*, BaseActorRenderContext*,
+//                               Actor*, Vec3 const&, Vec2 const&, bool)
+inline constexpr std::string_view kActorRenderDispatcherRender =
+    "E6 03 05 2A E5 03 04 AA E4 03 03 AA ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? D1 ? ? ? FD";
+
+// Actor::isPlayer() const
+inline constexpr std::string_view kActorIsPlayer =
+    "? ? ? F9 ? ? ? 52 ? ? ? 72 ? ? ? A9 08 01 0B CB ? ? ? D3 ? ? ? 51 0C 01 0A 8A "
+    "? ? ? B9 6B 0D 0C 8B ? ? ? F9 ? ? ? F9 ? ? ? B1 ? ? ? 54 8B 15 0B 8B ? ? ? B9 "
+    "BF 01 0A 6B ? ? ? 54 ? ? ? F9 7F 01 09 EB ? ? ? 54 ? ? ? F9 ? ? ? B4 ? ? ? A9 "
+    "? ? ? D3 6B 01 09 CB 5F 0D 8B EB ? ? ? 54 ? ? ? F8 ? ? ? B4 ? ? ? 92 ? ? ? 12 "
+    "? ? ? 92 ? ? ? B8 28 01 08 4A ? ? ? 12 1F 01 09 6B E0 27 9F 1A C0 03 5F D6 "
+    "E0 03 1F 2A C0 03 5F D6 ? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
+    "56 D0 3B D5";
+
+inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
+
+} // namespace leviboost::sig
