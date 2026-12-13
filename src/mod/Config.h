@@ -11,6 +11,7 @@ struct ModConfig {
     bool enabled = true;
     int distance = 64;
     bool cullPlayers = false;
+    bool cullBehind = true;
     bool logStats = false;
 };
 
@@ -37,6 +38,10 @@ template <> struct pl::config::Schema<leviboost::ModConfig> {
         if (name == "cullPlayers")
             return {.title = "Cull Players",
                     .description = "Also hide other players beyond the distance. Off by default."};
+        if (name == "cullBehind")
+            return {.title = "Cull Behind Camera",
+                    .description =
+                        "Skip entities entirely behind the camera. Nothing visible is removed."};
         if (name == "logStats")
             return {.title = "Log Stats",
                     .description = "Log how many entities are culled every few seconds."};

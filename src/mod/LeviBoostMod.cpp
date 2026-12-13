@@ -44,6 +44,7 @@ ActorIsPlayerFn g_actorIsPlayer = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
+std::atomic<bool> g_cullBehind{true};
 std::atomic<bool> g_logStats{false};
 std::atomic<int> g_capBlocks{64};
 
@@ -52,14 +53,21 @@ std::atomic<float> g_camX{0.0f};
 std::atomic<float> g_camY{0.0f};
 std::atomic<float> g_camZ{0.0f};
 
+std::atomic<bool> g_forwardValid{false};
+std::atomic<float> g_forwardX{0.0f};
+std::atomic<float> g_forwardY{0.0f};
+std::atomic<float> g_forwardZ{0.0f};
+
 // > 0 while LevelRenderer::render is running, so we only cull world actors and
 // never UI previews (inventory paper doll, HUD icons, ...).
 std::atomic<int> g_worldRenderDepth{0};
 
 std::atomic<std::uint64_t> g_rendered{0};
 std::atomic<std::uint64_t> g_culled{0};
+std::atomic<std::uint64_t> g_culledBehind{0};
 std::atomic<bool> g_loggedFirstCull{false};
 std::atomic<bool> g_loggedWorldRender{false};
+std::atomic<bool> g_loggedForwardState{false};
 
 pl::log::Logger *g_logger = nullptr;
 
@@ -126,18 +134,60 @@ bool readActorPosition(void *actor, Vec3f &out) {
     return true;
 }
 
-bool actorCenter(void *actor, Vec3f &out) {
+bool actorBounds(void *actor, Vec3f &center, float &radius) {
     Aabb box{};
     if (readActorBox(actor, box)) {
-        out.x = (box.min.x + box.max.x) * 0.5f;
-        out.y = (box.min.y + box.max.y) * 0.5f;
-        out.z = (box.min.z + box.max.z) * 0.5f;
-        return true;
+        center.x = (box.min.x + box.max.x) * 0.5f;
+        center.y = (box.min.y + box.max.y) * 0.5f;
+        center.z = (box.min.z + box.max.z) * 0.5f;
+        const float hx = (box.max.x - box.min.x) * 0.5f;
+        const float hy = (box.max.y - box.min.y) * 0.5f;
+        const float hz = (box.max.z - box.min.z) * 0.5f;
+        radius = std::sqrt(hx * hx + hy * hy + hz * hz);
+        return std::isfinite(radius) && radius < 64.0f;
     }
-    return readActorPosition(actor, out);
+
+    Vec3f position{};
+    if (!readActorPosition(actor, position)) return false;
+    center = position;
+    radius = 1.0f;
+    return true;
 }
 
-bool shouldCull(void *actor) {
+// Reads the camera look direction from LevelRendererPlayer. The forward and up
+// vectors must both be unit length and perpendicular, otherwise the layout does
+// not match this game build and backface culling stays off.
+bool readCameraBasis(void *levelRenderer, Vec3f &forward) {
+    if (!levelRenderer) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(levelRenderer);
+    const auto player = *reinterpret_cast<const std::uintptr_t *>(base + offsets::kLevelRendererPlayer);
+    if (!plausiblePointer(player)) return false;
+
+    const auto fwd = *reinterpret_cast<const Vec3f *>(player + offsets::kCameraForward);
+    const auto up = *reinterpret_cast<const Vec3f *>(player + offsets::kCameraUp);
+    if (!finitePosition(fwd) || !finitePosition(up)) return false;
+
+    const float forwardLength = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+    const float upLength = std::sqrt(up.x * up.x + up.y * up.y + up.z * up.z);
+    if (!std::isfinite(forwardLength) || !std::isfinite(upLength)) return false;
+    if (forwardLength < 0.85f || forwardLength > 1.15f) return false;
+    if (upLength < 0.85f || upLength > 1.15f) return false;
+
+    // In normal gameplay the up vector points mostly towards +Y; an upside-down
+    // reading means the offsets are wrong.
+    if (up.y / upLength < 0.5f) return false;
+
+    const float dot = fwd.x * up.x + fwd.y * up.y + fwd.z * up.z;
+    if (!std::isfinite(dot) || std::fabs(dot) / (forwardLength * upLength) > 0.25f) return false;
+
+    forward.x = fwd.x / forwardLength;
+    forward.y = fwd.y / forwardLength;
+    forward.z = fwd.z / forwardLength;
+    return true;
+}
+
+bool shouldCull(void *actor, bool &behind) {
+    behind = false;
     if (!actor) return false;
 
     if (!g_cullPlayers.load(std::memory_order_relaxed)) {
@@ -147,7 +197,8 @@ bool shouldCull(void *actor) {
     }
 
     Vec3f center{};
-    if (!actorCenter(actor, center)) return false;
+    float radius = 0.0f;
+    if (!actorBounds(actor, center, radius)) return false;
 
     const float dx = center.x - g_camX.load(std::memory_order_relaxed);
     const float dy = center.y - g_camY.load(std::memory_order_relaxed);
@@ -156,7 +207,22 @@ bool shouldCull(void *actor) {
     if (!std::isfinite(distanceSquared)) return false;
 
     const float cap = static_cast<float>(g_capBlocks.load(std::memory_order_relaxed));
-    return distanceSquared > cap * cap;
+    if (distanceSquared > cap * cap) return true;
+
+    // Conservative frustum test: only drop actors whose whole bounding sphere is
+    // behind the camera plane. Nothing visible on screen is ever removed.
+    if (g_cullBehind.load(std::memory_order_relaxed) &&
+        g_forwardValid.load(std::memory_order_relaxed)) {
+        const float dot = dx * g_forwardX.load(std::memory_order_relaxed) +
+                          dy * g_forwardY.load(std::memory_order_relaxed) +
+                          dz * g_forwardZ.load(std::memory_order_relaxed);
+        if (std::isfinite(dot) && dot < -radius) {
+            behind = true;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::atomic<std::uint64_t> g_lastStatsMs{0};
@@ -171,9 +237,12 @@ void maybeLogStats() {
 
     const auto rendered = g_rendered.load(std::memory_order_relaxed);
     const auto culled = g_culled.load(std::memory_order_relaxed);
+    const auto behind = g_culledBehind.load(std::memory_order_relaxed);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
-    if (g_logger) g_logger->info("actor render: kept {}, culled {} (cap {} blocks)", rendered, culled, cap);
-    logLine(fmt::format("stats: kept={} culled={} cap={}", rendered, culled, cap));
+    if (g_logger)
+        g_logger->info("actor render: kept {}, culled {} ({} behind) cap {}", rendered, culled,
+                       behind, cap);
+    logLine(fmt::format("stats: kept={} culled={} behind={} cap={}", rendered, culled, behind, cap));
 }
 
 void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
@@ -200,23 +269,50 @@ void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     g_camX.store(camera.x, std::memory_order_relaxed);
     g_camY.store(camera.y, std::memory_order_relaxed);
     g_camZ.store(camera.z, std::memory_order_relaxed);
-    if (!g_cameraValid.exchange(true)) {
+    const bool cameraWasValid = g_cameraValid.exchange(true);
+    if (!cameraWasValid) {
         if (g_logger)
             g_logger->info("camera tracking active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y,
                            camera.z);
         logLine(fmt::format("camera active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y, camera.z));
     }
+
+    // Look direction comes from LevelRendererPlayer; it is only trusted after
+    // the forward/up orthonormal check inside readCameraBasis().
+    Vec3f forward{};
+    if (readCameraBasis(levelRenderer, forward)) {
+        g_forwardX.store(forward.x, std::memory_order_relaxed);
+        g_forwardY.store(forward.y, std::memory_order_relaxed);
+        g_forwardZ.store(forward.z, std::memory_order_relaxed);
+        g_forwardValid.store(true, std::memory_order_relaxed);
+        if (!g_loggedForwardState.exchange(true)) {
+            if (g_logger)
+                g_logger->info("backface culling active (forward {:.2f} {:.2f} {:.2f})", forward.x,
+                               forward.y, forward.z);
+            logLine(fmt::format("backface active forward={:.2f},{:.2f},{:.2f}", forward.x,
+                                forward.y, forward.z));
+        }
+    } else {
+        g_forwardValid.store(false, std::memory_order_relaxed);
+        if (!g_loggedForwardState.exchange(true)) {
+            if (g_logger)
+                g_logger->warn("camera basis mismatch, backface culling stays off");
+            logLine("backface off (camera basis mismatch)");
+        }
+    }
 }
 
 void actorRenderDetour(void *self, void *renderContext, void *actor, void *position, void *rotation,
                        int ignoreLighting) {
+    bool behind = false;
     const bool cull = g_cullEnabled.load(std::memory_order_relaxed) &&
                       g_cameraValid.load(std::memory_order_relaxed) &&
                       g_worldRenderDepth.load(std::memory_order_relaxed) > 0 &&
-                      shouldCull(actor);
+                      shouldCull(actor, behind);
 
     if (cull) {
         g_culled.fetch_add(1, std::memory_order_relaxed);
+        if (behind) g_culledBehind.fetch_add(1, std::memory_order_relaxed);
         if (!g_loggedFirstCull.exchange(true)) {
             const auto cap = g_capBlocks.load(std::memory_order_relaxed);
             if (g_logger) g_logger->info("first entity culled (cap {} blocks)", cap);
@@ -267,9 +363,9 @@ bool LeviBoostMod::load() {
     mConfig = mConfigFile->value();
 
     g_logPath = (self.getDataDir() / "leviboost.log").string();
-    logLine(fmt::format("loaded {} {} (enabled={} distance={} cullPlayers={} logStats={})",
+    logLine(fmt::format("loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} logStats={})",
                         self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance,
-                        mConfig.cullPlayers, mConfig.logStats));
+                        mConfig.cullPlayers, mConfig.cullBehind, mConfig.logStats));
 
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
@@ -319,6 +415,7 @@ bool LeviBoostMod::unload() {
 void LeviBoostMod::publishConfig() {
     g_cullEnabled.store(mConfig.enabled, std::memory_order_relaxed);
     g_cullPlayers.store(mConfig.cullPlayers, std::memory_order_relaxed);
+    g_cullBehind.store(mConfig.cullBehind, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
 }
