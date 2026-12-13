@@ -18,10 +18,11 @@ inline constexpr std::size_t kLevelRendererPlayer = 0x440;
 // LevelRendererPlayer::mCamPos
 inline constexpr std::size_t kCameraPosition = 0x61C;
 
-// LevelRendererPlayer::mCameraForward / mCameraUp. Both are unit vectors, which
-// lets the mod verify the layout before using them.
-inline constexpr std::size_t kCameraForward = 0x1188;
-inline constexpr std::size_t kCameraUp = 0x1194;
+// Camera orientation quaternion, first argument of UpdatePlayerFromCamera.
+inline constexpr std::size_t kCameraOrientation = 0x30;
+
+// Actor::mActorRotationComponent
+inline constexpr std::size_t kActorRotationComponent = 0x240;
 
 // Actor built-in component slots, starting at Actor::mStateVectorComponent.
 inline constexpr std::size_t kActorStateVectorComponent = 0x230;

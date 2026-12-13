@@ -41,6 +41,11 @@ inline constexpr std::string_view kActorIsPlayer =
     "E0 03 1F 2A C0 03 5F D6 ? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
     "56 D0 3B D5";
 
+// Player::updatePlayerFromCamera(CameraComponent*, void*, Player*)
+inline constexpr std::string_view kUpdatePlayerFromCamera =
+    "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 "
+    "? ? ? 52 F3 03 02 AA";
+
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 
 } // namespace leviboost::sig

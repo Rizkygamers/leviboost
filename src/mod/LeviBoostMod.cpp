@@ -26,6 +26,7 @@ using RenderLevelFn = void (*)(void *levelRenderer, void *screenContext, void *v
 using ActorRenderFn = void (*)(void *self, void *renderContext, void *actor, void *position,
                                void *rotation, int ignoreLighting);
 using ActorIsPlayerFn = bool (*)(void *actor);
+using UpdatePlayerFromCameraFn = void (*)(void *camera, void *component, void *player);
 
 struct Vec3f {
     float x;
@@ -41,6 +42,7 @@ struct Aabb {
 RenderLevelFn g_origRenderLevel = nullptr;
 ActorRenderFn g_origActorRender = nullptr;
 ActorIsPlayerFn g_actorIsPlayer = nullptr;
+UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
@@ -58,6 +60,10 @@ std::atomic<float> g_forwardX{0.0f};
 std::atomic<float> g_forwardY{0.0f};
 std::atomic<float> g_forwardZ{0.0f};
 
+// Set by the UpdatePlayerFromCamera hook; tells us who the local player is and
+// which way the camera looks.
+std::atomic<bool> g_playerValid{false};
+
 // > 0 while LevelRenderer::render is running, so we only cull world actors and
 // never UI previews (inventory paper doll, HUD icons, ...).
 std::atomic<int> g_worldRenderDepth{0};
@@ -68,6 +74,7 @@ std::atomic<std::uint64_t> g_culledBehind{0};
 std::atomic<bool> g_loggedFirstCull{false};
 std::atomic<bool> g_loggedWorldRender{false};
 std::atomic<bool> g_loggedForwardState{false};
+std::atomic<bool> g_loggedForwardOff{false};
 
 pl::log::Logger *g_logger = nullptr;
 
@@ -154,35 +161,100 @@ bool actorBounds(void *actor, Vec3f &center, float &radius) {
     return true;
 }
 
-// Reads the camera look direction from LevelRendererPlayer. The forward and up
-// vectors must both be unit length and perpendicular, otherwise the layout does
-// not match this game build and backface culling stays off.
-bool readCameraBasis(void *levelRenderer, Vec3f &forward) {
-    if (!levelRenderer) return false;
-    const auto base = reinterpret_cast<std::uintptr_t>(levelRenderer);
-    const auto player = *reinterpret_cast<const std::uintptr_t *>(base + offsets::kLevelRendererPlayer);
-    if (!plausiblePointer(player)) return false;
+// Quaternion helpers. The field order inside the camera quaternion is not
+// documented, so both common layouts are tried and validated before use.
+struct Quat {
+    float x;
+    float y;
+    float z;
+    float w;
+};
 
-    const auto fwd = *reinterpret_cast<const Vec3f *>(player + offsets::kCameraForward);
-    const auto up = *reinterpret_cast<const Vec3f *>(player + offsets::kCameraUp);
-    if (!finitePosition(fwd) || !finitePosition(up)) return false;
+Vec3f rotateVector(const Quat &q, const Vec3f &v) {
+    const Vec3f u{q.x, q.y, q.z};
+    const Vec3f t{2.0f * (u.y * v.z - u.z * v.y), 2.0f * (u.z * v.x - u.x * v.z),
+                  2.0f * (u.x * v.y - u.y * v.x)};
+    return {v.x + q.w * t.x + (u.y * t.z - u.z * t.y),
+            v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+            v.z + q.w * t.z + (u.x * t.y - u.y * t.x)};
+}
 
-    const float forwardLength = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
-    const float upLength = std::sqrt(up.x * up.x + up.y * up.y + up.z * up.z);
-    if (!std::isfinite(forwardLength) || !std::isfinite(upLength)) return false;
-    if (forwardLength < 0.85f || forwardLength > 1.15f) return false;
-    if (upLength < 0.85f || upLength > 1.15f) return false;
+float dotProduct(const Vec3f &a, const Vec3f &b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
 
-    // In normal gameplay the up vector points mostly towards +Y; an upside-down
-    // reading means the offsets are wrong.
-    if (up.y / upLength < 0.5f) return false;
+Vec3f normalized(const Vec3f &v) {
+    const float length = std::sqrt(dotProduct(v, v));
+    if (!std::isfinite(length) || length < 1.0e-4f) return {0.0f, 0.0f, 0.0f};
+    return {v.x / length, v.y / length, v.z / length};
+}
 
-    const float dot = fwd.x * up.x + fwd.y * up.y + fwd.z * up.z;
-    if (!std::isfinite(dot) || std::fabs(dot) / (forwardLength * upLength) > 0.25f) return false;
+// Minecraft yaw: 0 degrees faces +Z, 90 degrees faces -X.
+Vec3f horizontalForward(float yawDegrees) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float yaw = yawDegrees * kDegToRad;
+    return {-std::sin(yaw), 0.0f, std::cos(yaw)};
+}
 
-    forward.x = fwd.x / forwardLength;
-    forward.y = fwd.y / forwardLength;
-    forward.z = fwd.z / forwardLength;
+// Reads the local player body yaw from its rotation component. Body yaw follows
+// the camera in both first and third person, so it is a safe fallback.
+bool readPlayerYaw(void *player, float &yaw) {
+    if (!plausiblePointer(reinterpret_cast<std::uintptr_t>(player))) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(player);
+    const auto rotation = *reinterpret_cast<const std::uintptr_t *>(base + offsets::kActorRotationComponent);
+    if (!plausiblePointer(rotation)) return false;
+    const auto values = reinterpret_cast<const float *>(rotation);
+    const float pitch = values[0];
+    const float yawDegrees = values[1];
+    if (!std::isfinite(pitch) || !std::isfinite(yawDegrees)) return false;
+    if (std::fabs(pitch) > 100.0f || std::fabs(yawDegrees) > 1.0e6f) return false;
+    yaw = yawDegrees;
+    return true;
+}
+
+// Best effort camera direction. Prefers the exact camera quaternion; the sign
+// and field order are pinned down against the player yaw, and anything doubtful
+// falls back to the horizontal yaw direction.
+bool computeForward(void *camera, void *player, Vec3f &forward, const char *&source) {
+    float yaw = 0.0f;
+    if (!readPlayerYaw(player, yaw)) return false;
+    const Vec3f horizontal = horizontalForward(yaw);
+
+    if (camera) {
+        const auto raw = reinterpret_cast<const float *>(
+            reinterpret_cast<std::uintptr_t>(camera) + offsets::kCameraOrientation);
+        const float values[4] = {raw[0], raw[1], raw[2], raw[3]};
+        const Quat layouts[2] = {
+            {.x = values[0], .y = values[1], .z = values[2], .w = values[3]},
+            {.x = values[1], .y = values[2], .z = values[3], .w = values[0]},
+        };
+        float bestScore = -2.0f;
+        Vec3f best{};
+        for (const auto &q : layouts) {
+            const float norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!std::isfinite(norm) || norm < 0.8f || norm > 1.2f) continue;
+            const Vec3f up = rotateVector(q, {0.0f, 1.0f, 0.0f});
+            const Vec3f axis = rotateVector(q, {0.0f, 0.0f, 1.0f});
+            if (!finitePosition(up) || !finitePosition(axis)) continue;
+            if (normalized(up).y < 0.3f) continue;
+            for (const float sign : {1.0f, -1.0f}) {
+                const Vec3f candidate = normalized(Vec3f{axis.x * sign, axis.y * sign, axis.z * sign});
+                const float score = dotProduct(candidate, horizontal);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+        }
+        if (bestScore > 0.6f) {
+            forward = best;
+            source = "quaternion";
+            return true;
+        }
+    }
+
+    forward = horizontal;
+    source = "yaw";
     return true;
 }
 
@@ -277,28 +349,41 @@ void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
         logLine(fmt::format("camera active at {:.1f} {:.1f} {:.1f}", camera.x, camera.y, camera.z));
     }
 
-    // Look direction comes from LevelRendererPlayer; it is only trusted after
-    // the forward/up orthonormal check inside readCameraBasis().
+}
+
+void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
+    if (g_origUpdatePlayerFromCamera)
+        g_origUpdatePlayerFromCamera(camera, component, player);
+
+    if (!g_cullEnabled.load(std::memory_order_relaxed)) return;
+
+    if (!g_playerValid.exchange(true)) {
+        if (g_logger)
+            g_logger->info("local player found at 0x{:x}", reinterpret_cast<std::uintptr_t>(player));
+        logLine(fmt::format("player found at 0x{:x}", reinterpret_cast<std::uintptr_t>(player)));
+    }
+
     Vec3f forward{};
-    if (readCameraBasis(levelRenderer, forward)) {
-        g_forwardX.store(forward.x, std::memory_order_relaxed);
-        g_forwardY.store(forward.y, std::memory_order_relaxed);
-        g_forwardZ.store(forward.z, std::memory_order_relaxed);
-        g_forwardValid.store(true, std::memory_order_relaxed);
-        if (!g_loggedForwardState.exchange(true)) {
-            if (g_logger)
-                g_logger->info("backface culling active (forward {:.2f} {:.2f} {:.2f})", forward.x,
-                               forward.y, forward.z);
-            logLine(fmt::format("backface active forward={:.2f},{:.2f},{:.2f}", forward.x,
-                                forward.y, forward.z));
-        }
-    } else {
+    const char *source = nullptr;
+    if (!computeForward(camera, player, forward, source)) {
         g_forwardValid.store(false, std::memory_order_relaxed);
-        if (!g_loggedForwardState.exchange(true)) {
-            if (g_logger)
-                g_logger->warn("camera basis mismatch, backface culling stays off");
-            logLine("backface off (camera basis mismatch)");
+        if (!g_loggedForwardOff.exchange(true)) {
+            if (g_logger) g_logger->warn("camera direction unavailable, backface culling stays off");
+            logLine("backface off (no camera direction)");
         }
+        return;
+    }
+
+    g_forwardX.store(forward.x, std::memory_order_relaxed);
+    g_forwardY.store(forward.y, std::memory_order_relaxed);
+    g_forwardZ.store(forward.z, std::memory_order_relaxed);
+    g_forwardValid.store(true, std::memory_order_relaxed);
+    if (!g_loggedForwardState.exchange(true)) {
+        if (g_logger)
+            g_logger->info("backface culling active via {} (forward {:.2f} {:.2f} {:.2f})", source,
+                           forward.x, forward.y, forward.z);
+        logLine(fmt::format("backface active via {} forward={:.2f},{:.2f},{:.2f}", source,
+                            forward.x, forward.y, forward.z));
     }
 }
 
@@ -460,11 +545,16 @@ bool LeviBoostMod::installHooks() {
     const auto actorIsPlayer =
         pl::memory::resolveSignature(sig::kActorIsPlayer, sig::kMinecraftLibrary);
 
-    logger.info("signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x}", renderLevel,
-                actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer);
-    logLine(fmt::format("signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x}",
-                        renderLevel, actorRender, actorRenderViaBody ? " (body)" : "",
-                        actorIsPlayer));
+    const auto updatePlayerFromCamera =
+        pl::memory::resolveSignature(sig::kUpdatePlayerFromCamera, sig::kMinecraftLibrary);
+
+    logger.info("signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x}",
+                renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
+                updatePlayerFromCamera);
+    logLine(fmt::format(
+        "signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x} camera=0x{:x}",
+        renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
+        updatePlayerFromCamera));
 
     if (!renderLevel || !actorRender) {
         logger.error("Signature scan failed (renderLevel={:#x}, actorRender={:#x})", renderLevel,
@@ -498,6 +588,22 @@ bool LeviBoostMod::installHooks() {
         return false;
     }
 
+    // Optional: camera look direction for backface culling. Without it the mod
+    // still culls by distance, only the behind-camera pass stays off.
+    if (updatePlayerFromCamera) {
+        mUpdatePlayerCameraHook.emplace(reinterpret_cast<void *>(updatePlayerFromCamera),
+                                        reinterpret_cast<void *>(&updatePlayerFromCameraDetour),
+                                        reinterpret_cast<void **>(&g_origUpdatePlayerFromCamera));
+        if (mUpdatePlayerCameraHook->installed()) {
+            logger.info("camera direction hook installed");
+        } else {
+            mUpdatePlayerCameraHook.reset();
+            logger.warn("Failed to hook UpdatePlayerFromCamera, backface culling stays off");
+        }
+    } else {
+        logger.warn("UpdatePlayerFromCamera signature missing, backface culling stays off");
+    }
+
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
@@ -511,12 +617,16 @@ bool LeviBoostMod::installHooks() {
 
 void LeviBoostMod::teardown() {
     const std::lock_guard lock(mInstallMutex);
+    mUpdatePlayerCameraHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
+    g_origUpdatePlayerFromCamera = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     g_cameraValid.store(false, std::memory_order_relaxed);
+    g_playerValid.store(false, std::memory_order_relaxed);
+    g_forwardValid.store(false, std::memory_order_relaxed);
 }
 
 void LeviBoostMod::startWatcher() {
