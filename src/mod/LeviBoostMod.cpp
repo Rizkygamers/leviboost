@@ -75,6 +75,7 @@ std::atomic<bool> g_loggedFirstCull{false};
 std::atomic<bool> g_loggedWorldRender{false};
 std::atomic<bool> g_loggedForwardState{false};
 std::atomic<bool> g_loggedForwardOff{false};
+std::atomic<std::uint64_t> g_calls{0};
 
 pl::log::Logger *g_logger = nullptr;
 
@@ -311,10 +312,12 @@ void maybeLogStats() {
     const auto culled = g_culled.load(std::memory_order_relaxed);
     const auto behind = g_culledBehind.load(std::memory_order_relaxed);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
+    const auto calls = g_calls.load(std::memory_order_relaxed);
     if (g_logger)
-        g_logger->info("actor render: kept {}, culled {} ({} behind) cap {}", rendered, culled,
-                       behind, cap);
-    logLine(fmt::format("stats: kept={} culled={} behind={} cap={}", rendered, culled, behind, cap));
+        g_logger->info("actor render: calls {}, kept {}, culled {} ({} behind) cap {}", calls,
+                       rendered, culled, behind, cap);
+    logLine(fmt::format("stats: calls={} kept={} culled={} behind={} cap={}", calls, rendered,
+                        culled, behind, cap));
 }
 
 void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
@@ -389,6 +392,27 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
 
 void actorRenderDetour(void *self, void *renderContext, void *actor, void *position, void *rotation,
                        int ignoreLighting) {
+    const auto callIndex = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (callIndex <= 6) {
+        // Temporary tracing: confirm the hook really receives actors.
+        Vec3f center{};
+        float radius = 0.0f;
+        const bool plausible = plausiblePointer(reinterpret_cast<std::uintptr_t>(actor));
+        const bool hasBounds = plausible && actorBounds(actor, center, radius);
+        const bool isPlayer = (plausible && g_actorIsPlayer) ? g_actorIsPlayer(actor) : false;
+        const float dx = center.x - g_camX.load(std::memory_order_relaxed);
+        const float dy = center.y - g_camY.load(std::memory_order_relaxed);
+        const float dz = center.z - g_camZ.load(std::memory_order_relaxed);
+        const float distance = hasBounds ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f;
+        logLine(fmt::format(
+            "call#{} self=0x{:x} actor=0x{:x} plausible={} isPlayer={} bounds={} dist={:.1f} "
+            "center=({:.1f},{:.1f},{:.1f}) pos=0x{:x} rot=0x{:x}",
+            callIndex, reinterpret_cast<std::uintptr_t>(self),
+            reinterpret_cast<std::uintptr_t>(actor), plausible, isPlayer, hasBounds, distance,
+            center.x, center.y, center.z, reinterpret_cast<std::uintptr_t>(position),
+            reinterpret_cast<std::uintptr_t>(rotation)));
+    }
+
     bool behind = false;
     const bool cull = g_cullEnabled.load(std::memory_order_relaxed) &&
                       g_cameraValid.load(std::memory_order_relaxed) &&
