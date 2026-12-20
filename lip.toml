@@ -1,10 +1,10 @@
 format = 4
 id = "github.com/Rizkygamers/leviboost"
-version = "0.2.0"
+version = "0.2.1"
 
 [info]
 name = "LeviBoost"
-description = "Entity distance and behind-camera culling for better FPS on Minecraft Bedrock on Android."
+description = "Entity distance culling, behind-camera culling, and VSync unlock for better FPS on Minecraft Bedrock on Android."
 tags = ["performance", "utility"]
 
 [[variants.""]]
