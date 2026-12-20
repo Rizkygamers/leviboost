@@ -5,13 +5,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <fmt/format.h>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
+#include <vector>
 
 #include "mod/GameOffsets.h"
 #include "mod/Signatures.h"
@@ -299,6 +303,64 @@ bool shouldCull(void *actor, bool &behind) {
 }
 
 std::atomic<std::uint64_t> g_lastStatsMs{0};
+
+// Temporary: copy the mapped libminecraftpe.so image into the mod data folder
+// so the real entity render path can be analysed offline.
+void dumpMinecraftLibrary(const std::string &outPath) {
+    struct Map {
+        std::uintptr_t start;
+        std::uintptr_t end;
+        std::uint64_t offset;
+        bool readable;
+    };
+    std::vector<Map> maps;
+    std::uintptr_t base = ~std::uintptr_t{0};
+    if (FILE *f = std::fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long start = 0, end = 0, offset = 0;
+            char perms[8] = {};
+            char path[512] = {};
+            const int n = std::sscanf(line, "%llx-%llx %7s %llx %*s %*s %511[^\n]", &start, &end,
+                                      perms, &offset, path);
+            if (n < 4 || !std::strstr(path, "libminecraftpe.so")) continue;
+            if (start >= offset) base = std::min(base, std::uintptr_t(start - offset));
+            maps.push_back({start, end, offset, perms[0] == 'r'});
+        }
+        std::fclose(f);
+    }
+    if (maps.empty() || base == ~std::uintptr_t{0}) {
+        logLine("dump: libminecraftpe.so not found in maps");
+        return;
+    }
+    const int fd = ::open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        logLine(fmt::format("dump: cannot open {}", outPath));
+        return;
+    }
+    std::vector<char> buf(1 << 20);
+    std::uint64_t total = 0;
+    bool failed = false;
+    for (const auto &m : maps) {
+        if (!m.readable) continue;
+        const std::uint64_t pos = m.start - base;
+        for (std::uintptr_t cur = m.start; cur < m.end;) {
+            const std::size_t len = std::min<std::size_t>(buf.size(), m.end - cur);
+            std::memcpy(buf.data(), reinterpret_cast<const void *>(cur), len);
+            if (::pwrite(fd, buf.data(), len, static_cast<off_t>(pos + (cur - m.start))) !=
+                static_cast<ssize_t>(len)) {
+                failed = true;
+                break;
+            }
+            total += len;
+            cur += len;
+        }
+        if (failed) break;
+    }
+    ::close(fd);
+    logLine(fmt::format("dump: {} bytes base=0x{:x} failed={} -> {}", total, base, failed,
+                        outPath));
+}
 
 void maybeLogStats() {
     if (!g_logStats.load(std::memory_order_relaxed)) return;
@@ -636,6 +698,12 @@ bool LeviBoostMod::installHooks() {
                 includePlayers ? "included" : "protected");
     logLine(fmt::format("hooks installed (cap={} players={})", cap,
                         includePlayers ? "included" : "protected"));
+
+    // Temporary debug dump, run once in the background.
+    const auto dumpPath = (getSelf().getDataDir() / "mcpe_dump.bin").string();
+    if (!std::filesystem::exists(dumpPath)) {
+        std::thread([dumpPath] { dumpMinecraftLibrary(dumpPath); }).detach();
+    }
     return true;
 }
 
