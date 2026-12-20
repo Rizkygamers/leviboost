@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <fmt/format.h>
-#include <link.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,6 +27,10 @@ using ActorRenderFn = void (*)(void *self, void *renderContext, void *actor, voi
                                void *rotation, void *extra, int flag);
 using ActorIsPlayerFn = bool (*)(void *actor);
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *component, void *player);
+using SetupFogPlayerFn = void (*)(void *_this, void *screenContext, float a3);
+// x1 packs the requested chunk radius in the low 32 bits and the max-radius
+// byte in bits 32-39.
+using RequestChunkRadiusCtorFn = void (*)(void *self, std::uint64_t radiusAndMax);
 
 struct Vec3f {
     float x;
@@ -44,6 +47,8 @@ RenderLevelFn g_origRenderLevel = nullptr;
 ActorRenderFn g_origActorRender = nullptr;
 ActorIsPlayerFn g_actorIsPlayer = nullptr;
 UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
+SetupFogPlayerFn g_origSetupFogPlayer = nullptr;
+RequestChunkRadiusCtorFn g_origRequestChunkRadiusCtor = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
@@ -51,6 +56,10 @@ std::atomic<bool> g_cullBehind{true};
 std::atomic<bool> g_disableVsync{false};
 std::atomic<bool> g_logStats{false};
 std::atomic<int> g_capBlocks{64};
+std::atomic<float> g_fogScale{1.0f};
+std::atomic<bool> g_loggedFog{false};
+std::atomic<int> g_renderDistance{0};
+std::atomic<bool> g_loggedRadius{false};
 void logLine(const std::string &line);
 
 using EglSwapBuffersFn = int (*)(void *, void *);
@@ -117,35 +126,6 @@ pl::log::Logger *g_logger = nullptr;
 // pulling logcat. Only a handful of lines per session are written.
 std::mutex g_logMutex;
 std::string g_logPath;
-
-// Temporary dev helper: copy libminecraftpe.so next to the log for offline RE.
-void dumpMinecraftLibrary() {
-    if (g_logPath.empty()) return;
-    std::string found;
-    dl_iterate_phdr(
-        [](dl_phdr_info *info, size_t, void *data) -> int {
-            if (info->dlpi_name && std::string(info->dlpi_name).find("libminecraftpe.so") !=
-                                       std::string::npos) {
-                *static_cast<std::string *>(data) = info->dlpi_name;
-                return 1;
-            }
-            return 0;
-        },
-        &found);
-    if (found.empty()) {
-        logLine("dump: libminecraftpe path not found");
-        return;
-    }
-    const auto outPath = std::filesystem::path(g_logPath).parent_path() / "mcpe_dump.bin";
-    std::ifstream in(found, std::ios::binary);
-    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
-    if (!in || !out) {
-        logLine(fmt::format("dump: open failed in={} out={}", in.is_open(), out.is_open()));
-        return;
-    }
-    out << in.rdbuf();
-    logLine(fmt::format("dump: wrote {} bytes from {}", std::filesystem::file_size(outPath), found));
-}
 
 void logLine(const std::string &line) {
     if (g_logPath.empty()) return;
@@ -383,6 +363,43 @@ void maybeLogStats() {
                         culled, behind, cap));
 }
 
+void requestChunkRadiusCtorDetour(void *self, std::uint64_t radiusAndMax) {
+    const int radius = g_renderDistance.load(std::memory_order_relaxed);
+    if (radius > 0) {
+        radiusAndMax = (radiusAndMax & 0xffffffff00000000ull) |
+                       static_cast<std::uint32_t>(
+                           std::clamp(radius, 2, 64));
+        if (!g_loggedRadius.exchange(true)) {
+            if (g_logger) g_logger->info("render distance requested: {} chunks", radius);
+            logLine(fmt::format("render distance requested: {} chunks", radius));
+        }
+    }
+    if (g_origRequestChunkRadiusCtor) g_origRequestChunkRadiusCtor(self, radiusAndMax);
+}
+
+void setupFogPlayerDetour(void *_this, void *screenContext, float a3) {
+    if (g_origSetupFogPlayer) g_origSetupFogPlayer(_this, screenContext, a3);
+    const float scale = g_fogScale.load(std::memory_order_relaxed);
+    if (scale <= 1.001f || !_this || (reinterpret_cast<std::uintptr_t>(_this) & 7) != 0) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(_this);
+    auto *start = reinterpret_cast<float *>(base + offsets::kBaseFogStart);
+    auto *end = reinterpret_cast<float *>(base + offsets::kBaseFogEnd);
+    auto *density = reinterpret_cast<float *>(base + offsets::kFogDensityMax);
+    const float s = *start, e = *end, d = *density;
+    if (!std::isfinite(s) || !std::isfinite(e) || !std::isfinite(d) || s <= 0.0f || e <= 0.0f ||
+        s > 1.0e7f || e > 1.0e7f || d < 0.0f || d > 1.0f)
+        return;
+    *start = std::min(s * scale, 1.0e8f);
+    *end = std::min(e * scale, 1.0e8f);
+    *density = d / scale;
+    if (!g_loggedFog.exchange(true)) {
+        if (g_logger) g_logger->info("fog scaled x{:.1f} start {:.0f}->{:.0f} end {:.0f}->{:.0f}",
+                                     scale, s, *start, e, *end);
+        logLine(fmt::format("fog scaled x{:.1f} start={:.0f}->{:.0f} end={:.0f}->{:.0f}", scale, s,
+                            *start, e, *end));
+    }
+}
+
 void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     g_worldRenderDepth.fetch_add(1, std::memory_order_relaxed);
     if (g_origRenderLevel) g_origRenderLevel(levelRenderer, screenContext, view);
@@ -519,9 +536,10 @@ bool LeviBoostMod::load() {
     g_logPath = (self.getDataDir() / "leviboost.log").string();
     logLine(fmt::format(
         "loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} disableVsync={} "
-        "logStats={})",
+        "fogScale={} renderDistance={} logStats={})",
         self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance, mConfig.cullPlayers,
-        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats));
+        mConfig.cullBehind, mConfig.disableVsync, mConfig.fogScale, mConfig.renderDistance,
+        mConfig.logStats));
 
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
@@ -575,6 +593,8 @@ void LeviBoostMod::publishConfig() {
     g_disableVsync.store(mConfig.disableVsync, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
+    g_fogScale.store(std::clamp(mConfig.fogScale, 1.0f, 16.0f), std::memory_order_relaxed);
+    g_renderDistance.store(std::clamp(mConfig.renderDistance, 0, 64), std::memory_order_relaxed);
 }
 
 bool LeviBoostMod::tryInstall() {
@@ -622,13 +642,22 @@ bool LeviBoostMod::installHooks() {
     const auto updatePlayerFromCamera =
         pl::memory::resolveSignature(sig::kUpdatePlayerFromCamera, sig::kMinecraftLibrary);
 
-    logger.info("signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x}",
-                renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
-                updatePlayerFromCamera);
-    logLine(fmt::format(
-        "signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x} camera=0x{:x}",
+    const auto setupFogPlayer =
+        pl::memory::resolveSignature(sig::kSetupFogPlayer, sig::kMinecraftLibrary);
+
+    const auto requestChunkRadiusCtor =
+        pl::memory::resolveSignature(sig::kRequestChunkRadiusCtor, sig::kMinecraftLibrary);
+
+    logger.info(
+        "signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x} fog={:#x} "
+        "chunkRadius={:#x}",
         renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
-        updatePlayerFromCamera));
+        updatePlayerFromCamera, setupFogPlayer, requestChunkRadiusCtor);
+    logLine(fmt::format(
+        "signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x} camera=0x{:x} "
+        "fog=0x{:x} chunkRadius=0x{:x}",
+        renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
+        updatePlayerFromCamera, setupFogPlayer, requestChunkRadiusCtor));
 
     if (!renderLevel || !actorRender) {
         logger.error("Signature scan failed (renderLevel={:#x}, actorRender={:#x})", renderLevel,
@@ -678,6 +707,44 @@ bool LeviBoostMod::installHooks() {
         logger.warn("UpdatePlayerFromCamera signature missing, backface culling stays off");
     }
 
+    // Optional: fog distance scaling.
+    if (setupFogPlayer) {
+        mFogHook.emplace(reinterpret_cast<void *>(setupFogPlayer),
+                         reinterpret_cast<void *>(&setupFogPlayerDetour),
+                         reinterpret_cast<void **>(&g_origSetupFogPlayer));
+        if (mFogHook->installed()) {
+            logger.info("fog hook installed");
+            logLine("fog hook installed");
+        } else {
+            mFogHook.reset();
+            g_origSetupFogPlayer = nullptr;
+            logger.warn("Failed to hook SetupFogPlayer, fog stays vanilla");
+            logLine("fog hook failed");
+        }
+    } else {
+        logger.warn("SetupFogPlayer signature missing, fog stays vanilla");
+        logLine("fog signature missing");
+    }
+
+    // Optional: override the chunk radius requested from the (local) server.
+    if (requestChunkRadiusCtor) {
+        mChunkRadiusHook.emplace(reinterpret_cast<void *>(requestChunkRadiusCtor),
+                                 reinterpret_cast<void *>(&requestChunkRadiusCtorDetour),
+                                 reinterpret_cast<void **>(&g_origRequestChunkRadiusCtor));
+        if (mChunkRadiusHook->installed()) {
+            logger.info("chunk radius hook installed");
+            logLine("chunk radius hook installed");
+        } else {
+            mChunkRadiusHook.reset();
+            g_origRequestChunkRadiusCtor = nullptr;
+            logger.warn("Failed to hook RequestChunkRadiusPacket, distance stays vanilla");
+            logLine("chunk radius hook failed");
+        }
+    } else {
+        logger.warn("RequestChunkRadius signature missing, distance stays vanilla");
+        logLine("chunk radius signature missing");
+    }
+
     // Optional: vsync override via the system EGL library.
     if (resolveEgl()) {
         mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
@@ -697,7 +764,6 @@ bool LeviBoostMod::installHooks() {
         logLine("libEGL symbols missing");
     }
 
-    dumpMinecraftLibrary();
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
@@ -713,11 +779,15 @@ void LeviBoostMod::teardown() {
     const std::lock_guard lock(mInstallMutex);
     mEglSwapHook.reset();
     mUpdatePlayerCameraHook.reset();
+    mFogHook.reset();
+    mChunkRadiusHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
     g_origEglSwapBuffers = nullptr;
     g_origUpdatePlayerFromCamera = nullptr;
+    g_origSetupFogPlayer = nullptr;
+    g_origRequestChunkRadiusCtor = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     g_cameraValid.store(false, std::memory_order_relaxed);

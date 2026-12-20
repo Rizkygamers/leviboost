@@ -15,6 +15,11 @@ namespace leviboost::offsets {
 // LevelRenderer::mLevelRendererPlayer
 inline constexpr std::size_t kLevelRendererPlayer = 0x440;
 
+// LevelRendererPlayer fog fields (SetupFogPlayer).
+inline constexpr std::size_t kBaseFogStart = 0x434;
+inline constexpr std::size_t kBaseFogEnd = 0x438;
+inline constexpr std::size_t kFogDensityMax = 0x45C;
+
 // LevelRendererPlayer::mCamPos
 inline constexpr std::size_t kCameraPosition = 0x61C;
 

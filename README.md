@@ -1,7 +1,8 @@
 # LeviBoost
 
 Native LeviLauncher performance mod for Minecraft Bedrock on Android: entity
-distance culling plus an optional VSync unlock.
+distance culling, fog reduction, higher render distance, and an optional VSync
+unlock.
 
 The culling idea is the same as **EntityCulling** on Java Edition: far entities
 are not submitted to the renderer at all, so busy worlds (villages, farms,
@@ -16,6 +17,12 @@ frame rate is no longer capped at the screen refresh rate.
 - **Behind-camera culling** — actors entirely behind the camera are skipped too.
 - **VSync unlock** — forces EGL swap interval 0, configurable with
   `disableVsync` (enabled by default). May cause screen tearing.
+- **Fog/fade reduction** — scales `LevelRendererPlayer` fog start/end distance
+  and thins fog density, configurable with `fogScale` (1 = vanilla, higher =
+  less fog).
+- **Custom render distance** — overrides the chunk radius requested from the
+  local server (2-64 chunks), configurable with `renderDistance`. Takes effect
+  on the next world load.
 - **Players are protected by default** — other players are never culled unless
   `cullPlayers` is enabled.
 - **World-only culling** — only runs inside the world render pass, so inventory
@@ -36,6 +43,8 @@ frame rate is no longer capped at the screen refresh rate.
 | `distance` | `64` | Entities farther than this (blocks) are not rendered. Range 16-192 |
 | `cullPlayers` | `false` | Also cull other players |
 | `cullBehind` | `true` | Skip entities entirely behind the camera |
+| `fogScale` | `4.0` | Fog distance multiplier. Range 1-16; 1 = vanilla |
+| `renderDistance` | `0` | Requested chunk radius. Range 2-64; 0 = vanilla option value |
 | `disableVsync` | `true` | Force EGL swap interval 0 to remove the vsync frame cap. May cause tearing |
 | `logStats` | `false` | Log kept/culled counts every 5 seconds |
 
@@ -47,7 +56,11 @@ frame rate is no longer capped at the screen refresh rate.
    component center is compared with the camera position; when the distance
    exceeds the cap, the original render call is skipped.
 3. `Actor::isPlayer` is used to keep players visible unless explicitly allowed.
-4. `eglSwapBuffers` is hooked via the system `libEGL.so`; when `disableVsync` is
+4. `LevelRendererPlayer::setupFog` is hooked; fog start/end are multiplied by
+   `fogScale` and max fog density is divided by it, after validation.
+5. `RequestChunkRadiusPacket` construction is hooked; the requested chunk radius
+   is replaced with `renderDistance` when it is non-zero.
+6. `eglSwapBuffers` is hooked via the system `libEGL.so`; when `disableVsync` is
    on, `eglSwapInterval(display, 0)` is applied on every swap.
 
 Game functions are found by AArch64 signatures, so no exported C++ symbols are
@@ -62,7 +75,7 @@ The mod writes a few lines to `mods/leviboost/data/leviboost.log` (also visible
 through `logcat`), for example:
 
 ```
-loaded LeviBoost 0.2.1 (enabled=true distance=64 cullPlayers=false cullBehind=true disableVsync=true logStats=false)
+loaded LeviBoost 0.2.2 (enabled=true distance=64 cullPlayers=false cullBehind=true disableVsync=true fogScale=4 renderDistance=0 logStats=false)
 egl swap hook installed
 hooks installed (cap=64 players=protected)
 world render hook running
@@ -90,10 +103,15 @@ Builds run on GitHub Actions (`.github/workflows/build.yml`) and produce a
 ./scripts/package.ps1 -Abi arm64-v8a
 ```
 
-Import the generated `build-arm64-v8a/leviboost-0.2.1-arm64-v8a.levipack` into
+Import the generated `build-arm64-v8a/leviboost-0.2.2-arm64-v8a.levipack` into
 LeviLauncher.
 
 ## Notes
+
+`renderDistance` is requested from the local single-player server; the server
+may still clamp it depending on world/device limits. Fog scaling also affects
+underwater/nether fog proportionally, and very high values make distant terrain
+pop instead of fading in.
 
 This mod is client-side only and changes nothing about world data. Entities are
 culled visually; gameplay logic (AI, damage, redstone) still runs normally.

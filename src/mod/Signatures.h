@@ -48,6 +48,18 @@ inline constexpr std::string_view kUpdatePlayerFromCamera =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 "
     "? ? ? 52 F3 03 02 AA";
 
+// LevelRendererPlayer::setupFog (SetupFogPlayer), from BedrockTools.
+inline constexpr std::string_view kSetupFogPlayer =
+    "? ? ? D1 ? ? ? FD ? ? ? 6D ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
+    "57 D0 3B D5 F3 03 00 AA E0 03 01 AA ? ? ? F9";
+
+// RequestChunkRadiusPacket::RequestChunkRadiusPacket(uint64 radiusAndMax), the
+// single client-side construction site (PacketSender) for 1.26.70.3.
+inline constexpr std::string_view kRequestChunkRadiusCtor =
+    "68 91 FA F0 1F 20 00 79 00 FD 42 FD E8 5E 03 F0 08 21 30 91 08 00 00 F9 "
+    "28 00 80 52 1F FC 01 A9 00 04 00 FD 1F 28 00 B9 01 C0 02 F8 08 34 00 B9 "
+    "C0 03 5F D6";
+
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 
 } // namespace leviboost::sig
