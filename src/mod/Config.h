@@ -12,7 +12,7 @@ struct ModConfig {
     int distance = 64;
     bool cullPlayers = false;
     bool cullBehind = true;
-    bool disableVsync = false;
+    bool disableVsync = true;
     bool logStats = false;
 };
 
