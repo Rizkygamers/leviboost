@@ -19,17 +19,19 @@ inline constexpr std::string_view kRenderLevel =
     "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 57 D0 3B D5 F3 03 00 AA";
 
 // ActorRenderDispatcher::render(ActorRenderDispatcher*, BaseActorRenderContext*,
-//                               Actor*, Vec3 const&, Vec2 const&, bool)
+//                               Actor*, Vec3 const*, Vec3 const*, Vec2 const*, bool)
+// Entry of the function itself (world actor rendering calls this directly,
+// bypassing the 6-arg thunk at -0x18 that UI/paper-doll paths use).
 inline constexpr std::string_view kActorRenderDispatcherRender =
-    "E6 03 05 2A E5 03 04 AA E4 03 03 AA ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? D1 ? ? ? FD";
+    "FF 43 03 D1 E8 33 00 FD FD 7B 07 A9 FC 6F 08 A9 FA 67 09 A9 "
+    "F8 5F 0A A9 F6 57 0B A9 F4 4F 0C A9 FD C3 01 91 5B D0 3B D5";
 
 // Fallback for ActorRenderDispatcher::render when another mod has already
-// hooked the function and overwritten its entry instructions (the reason the
-// main signature can fail at runtime). These bytes sit 0x64 into the function,
-// far away from any entry patch, and are unique in libminecraftpe.so 1.26.70.3.
+// hooked the function and overwritten its entry instructions. These bytes sit
+// 0x4c into the function and are unique in libminecraftpe.so 1.26.70.3.
 inline constexpr std::string_view kActorRenderDispatcherBody =
     "A8 83 1E F8 E1 2F 52 95 02 3C 00 13 E0 03 00 91 C1 01 80 52 33 94 E4 94";
-inline constexpr std::uintptr_t kActorRenderDispatcherBodyOffset = 0x64;
+inline constexpr std::uintptr_t kActorRenderDispatcherBodyOffset = 0x4c;
 
 // Actor::isPlayer() const
 inline constexpr std::string_view kActorIsPlayer =

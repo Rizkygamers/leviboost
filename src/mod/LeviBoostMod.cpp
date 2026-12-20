@@ -5,17 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <fmt/format.h>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unistd.h>
-#include <vector>
 
 #include "mod/GameOffsets.h"
 #include "mod/Signatures.h"
@@ -28,7 +24,7 @@ namespace {
 
 using RenderLevelFn = void (*)(void *levelRenderer, void *screenContext, void *view);
 using ActorRenderFn = void (*)(void *self, void *renderContext, void *actor, void *position,
-                               void *rotation, int ignoreLighting);
+                               void *rotation, void *extra, int flag);
 using ActorIsPlayerFn = bool (*)(void *actor);
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *component, void *player);
 
@@ -304,64 +300,6 @@ bool shouldCull(void *actor, bool &behind) {
 
 std::atomic<std::uint64_t> g_lastStatsMs{0};
 
-// Temporary: copy the mapped libminecraftpe.so image into the mod data folder
-// so the real entity render path can be analysed offline.
-void dumpMinecraftLibrary(const std::string &outPath) {
-    struct Map {
-        std::uintptr_t start;
-        std::uintptr_t end;
-        std::uint64_t offset;
-        bool readable;
-    };
-    std::vector<Map> maps;
-    std::uintptr_t base = ~std::uintptr_t{0};
-    if (FILE *f = std::fopen("/proc/self/maps", "r")) {
-        char line[1024];
-        while (std::fgets(line, sizeof line, f)) {
-            unsigned long long start = 0, end = 0, offset = 0;
-            char perms[8] = {};
-            char path[512] = {};
-            const int n = std::sscanf(line, "%llx-%llx %7s %llx %*s %*s %511[^\n]", &start, &end,
-                                      perms, &offset, path);
-            if (n < 4 || !std::strstr(path, "libminecraftpe.so")) continue;
-            if (start >= offset) base = std::min(base, std::uintptr_t(start - offset));
-            maps.push_back({start, end, offset, perms[0] == 'r'});
-        }
-        std::fclose(f);
-    }
-    if (maps.empty() || base == ~std::uintptr_t{0}) {
-        logLine("dump: libminecraftpe.so not found in maps");
-        return;
-    }
-    const int fd = ::open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        logLine(fmt::format("dump: cannot open {}", outPath));
-        return;
-    }
-    std::vector<char> buf(1 << 20);
-    std::uint64_t total = 0;
-    bool failed = false;
-    for (const auto &m : maps) {
-        if (!m.readable) continue;
-        const std::uint64_t pos = m.start - base;
-        for (std::uintptr_t cur = m.start; cur < m.end;) {
-            const std::size_t len = std::min<std::size_t>(buf.size(), m.end - cur);
-            std::memcpy(buf.data(), reinterpret_cast<const void *>(cur), len);
-            if (::pwrite(fd, buf.data(), len, static_cast<off_t>(pos + (cur - m.start))) !=
-                static_cast<ssize_t>(len)) {
-                failed = true;
-                break;
-            }
-            total += len;
-            cur += len;
-        }
-        if (failed) break;
-    }
-    ::close(fd);
-    logLine(fmt::format("dump: {} bytes base=0x{:x} failed={} -> {}", total, base, failed,
-                        outPath));
-}
-
 void maybeLogStats() {
     if (!g_logStats.load(std::memory_order_relaxed)) return;
 
@@ -453,7 +391,7 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
 }
 
 void actorRenderDetour(void *self, void *renderContext, void *actor, void *position, void *rotation,
-                       int ignoreLighting) {
+                       void *extra, int flag) {
     const auto callIndex = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (callIndex <= 6) {
         // Temporary tracing: confirm the hook really receives actors.
@@ -468,11 +406,14 @@ void actorRenderDetour(void *self, void *renderContext, void *actor, void *posit
         const float distance = hasBounds ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f;
         logLine(fmt::format(
             "call#{} self=0x{:x} actor=0x{:x} plausible={} isPlayer={} bounds={} dist={:.1f} "
-            "center=({:.1f},{:.1f},{:.1f}) pos=0x{:x} rot=0x{:x}",
+            "center=({:.1f},{:.1f},{:.1f}) worldDepth={} pos=0x{:x} rot=0x{:x} extra=0x{:x} "
+            "flag={}",
             callIndex, reinterpret_cast<std::uintptr_t>(self),
             reinterpret_cast<std::uintptr_t>(actor), plausible, isPlayer, hasBounds, distance,
-            center.x, center.y, center.z, reinterpret_cast<std::uintptr_t>(position),
-            reinterpret_cast<std::uintptr_t>(rotation)));
+            center.x, center.y, center.z, g_worldRenderDepth.load(std::memory_order_relaxed),
+            reinterpret_cast<std::uintptr_t>(position),
+            reinterpret_cast<std::uintptr_t>(rotation),
+            reinterpret_cast<std::uintptr_t>(extra), flag));
     }
 
     bool behind = false;
@@ -495,7 +436,8 @@ void actorRenderDetour(void *self, void *renderContext, void *actor, void *posit
 
     g_rendered.fetch_add(1, std::memory_order_relaxed);
     maybeLogStats();
-    if (g_origActorRender) g_origActorRender(self, renderContext, actor, position, rotation, ignoreLighting);
+    if (g_origActorRender)
+        g_origActorRender(self, renderContext, actor, position, rotation, extra, flag);
 }
 
 } // namespace
@@ -614,18 +556,20 @@ bool LeviBoostMod::installHooks() {
     const auto renderLevel =
         pl::memory::resolveSignature(sig::kRenderLevel, sig::kMinecraftLibrary);
 
-    // Another mod (Arke) hooks this function first and overwrites its entry, so
-    // the entry signature no longer matches at runtime. Prefer bytes inside the
-    // function body (untouched by entry patches) and walk back to the entry.
+    // Prefer the real entry. If another mod already patched the entry bytes, fall
+    // back to untouched instructions inside the function body and walk back.
     bool actorRenderViaBody = false;
     auto actorRender =
-        pl::memory::resolveSignature(sig::kActorRenderDispatcherBody, sig::kMinecraftLibrary);
-    if (actorRender > sig::kActorRenderDispatcherBodyOffset) {
-        actorRender -= sig::kActorRenderDispatcherBodyOffset;
-        actorRenderViaBody = true;
-    } else {
+        pl::memory::resolveSignature(sig::kActorRenderDispatcherRender, sig::kMinecraftLibrary);
+    if (!actorRender) {
         actorRender =
-            pl::memory::resolveSignature(sig::kActorRenderDispatcherRender, sig::kMinecraftLibrary);
+            pl::memory::resolveSignature(sig::kActorRenderDispatcherBody, sig::kMinecraftLibrary);
+        if (actorRender > sig::kActorRenderDispatcherBodyOffset) {
+            actorRender -= sig::kActorRenderDispatcherBodyOffset;
+            actorRenderViaBody = true;
+        } else {
+            actorRender = 0;
+        }
     }
 
     const auto actorIsPlayer =
@@ -698,12 +642,6 @@ bool LeviBoostMod::installHooks() {
                 includePlayers ? "included" : "protected");
     logLine(fmt::format("hooks installed (cap={} players={})", cap,
                         includePlayers ? "included" : "protected"));
-
-    // Temporary debug dump, run once in the background.
-    const auto dumpPath = (getSelf().getDataDir() / "mcpe_dump.bin").string();
-    if (!std::filesystem::exists(dumpPath)) {
-        std::thread([dumpPath] { dumpMinecraftLibrary(dumpPath); }).detach();
-    }
     return true;
 }
 
