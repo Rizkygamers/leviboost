@@ -50,44 +50,37 @@ std::atomic<bool> g_cullBehind{true};
 std::atomic<bool> g_disableVsync{false};
 std::atomic<bool> g_logStats{false};
 std::atomic<int> g_capBlocks{64};
-std::atomic<std::uint64_t> g_renderFrames{0};
-std::atomic<bool> g_loggedVsync{false};
-
 void logLine(const std::string &line);
 
-using EglGetCurrentDisplayFn = void *(*)();
+using EglSwapBuffersFn = int (*)(void *, void *);
 using EglSwapIntervalFn = int (*)(void *, int);
 
-EglGetCurrentDisplayFn g_eglGetCurrentDisplay = nullptr;
+EglSwapBuffersFn g_eglSwapBuffers = nullptr;
+EglSwapBuffersFn g_origEglSwapBuffers = nullptr;
 EglSwapIntervalFn g_eglSwapInterval = nullptr;
+std::atomic<bool> g_loggedVsync{false};
 
 bool resolveEgl() {
-    if (g_eglGetCurrentDisplay && g_eglSwapInterval) return true;
+    if (g_eglSwapBuffers && g_eglSwapInterval) return true;
     void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
     if (!egl) egl = dlopen("libEGL.so", RTLD_NOW);
     if (!egl) return false;
-    g_eglGetCurrentDisplay =
-        reinterpret_cast<EglGetCurrentDisplayFn>(dlsym(egl, "eglGetCurrentDisplay"));
+    g_eglSwapBuffers = reinterpret_cast<EglSwapBuffersFn>(dlsym(egl, "eglSwapBuffers"));
     g_eglSwapInterval = reinterpret_cast<EglSwapIntervalFn>(dlsym(egl, "eglSwapInterval"));
-    return g_eglGetCurrentDisplay && g_eglSwapInterval;
+    return g_eglSwapBuffers && g_eglSwapInterval;
 }
 
-// Called once per world frame. Re-applies swap interval 0 periodically in case
-// the game resets it (e.g. after changing video settings).
-void applyVsyncOverride() {
-    if (!g_disableVsync.load(std::memory_order_relaxed)) return;
-    const auto frame = g_renderFrames.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (frame != 1 && (frame % 120) != 0) return;
-    if (!resolveEgl()) {
+// Hooking eglSwapBuffers gives us the real EGLDisplay on the thread that
+// actually owns the EGL context (renderLevel may run elsewhere).
+int eglSwapBuffersDetour(void *display, void *surface) {
+    if (g_disableVsync.load(std::memory_order_relaxed) && g_eglSwapInterval) {
+        const int rc = g_eglSwapInterval(display, 0);
         if (!g_loggedVsync.exchange(true))
-            logLine("vsync override unavailable (libEGL missing)");
-        return;
+            logLine(fmt::format("vsync: swap interval 0 rc={} display=0x{:x}", rc,
+                                reinterpret_cast<std::uintptr_t>(display)));
     }
-    void *display = g_eglGetCurrentDisplay();
-    if (!display) return;
-    if (g_eglSwapInterval(display, 0) != 0) {
-        if (!g_loggedVsync.exchange(true)) logLine("vsync disabled (swap interval 0)");
-    }
+    if (g_origEglSwapBuffers) return g_origEglSwapBuffers(display, surface);
+    return 0;
 }
 
 std::atomic<bool> g_cameraValid{false};
@@ -364,7 +357,6 @@ void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     g_worldRenderDepth.fetch_add(1, std::memory_order_relaxed);
     if (g_origRenderLevel) g_origRenderLevel(levelRenderer, screenContext, view);
     g_worldRenderDepth.fetch_sub(1, std::memory_order_relaxed);
-    applyVsyncOverride();
 
     if (!g_loggedWorldRender.exchange(true)) {
         if (g_logger) g_logger->info("world render hook is running");
@@ -656,6 +648,25 @@ bool LeviBoostMod::installHooks() {
         logger.warn("UpdatePlayerFromCamera signature missing, backface culling stays off");
     }
 
+    // Optional: vsync override via the system EGL library.
+    if (resolveEgl()) {
+        mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
+                             reinterpret_cast<void *>(&eglSwapBuffersDetour),
+                             reinterpret_cast<void **>(&g_origEglSwapBuffers));
+        if (!mEglSwapHook->installed()) {
+            mEglSwapHook.reset();
+            g_origEglSwapBuffers = nullptr;
+            logger.warn("Failed to hook eglSwapBuffers, vsync override unavailable");
+            logLine("egl hook failed");
+        } else {
+            logger.info("EGL swap hook installed");
+            logLine("egl swap hook installed");
+        }
+    } else {
+        logger.warn("libEGL symbols missing, vsync override unavailable");
+        logLine("libEGL symbols missing");
+    }
+
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
@@ -669,10 +680,12 @@ bool LeviBoostMod::installHooks() {
 
 void LeviBoostMod::teardown() {
     const std::lock_guard lock(mInstallMutex);
+    mEglSwapHook.reset();
     mUpdatePlayerCameraHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
+    g_origEglSwapBuffers = nullptr;
     g_origUpdatePlayerFromCamera = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
