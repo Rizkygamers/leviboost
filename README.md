@@ -30,6 +30,7 @@ more FPS and less GPU load without touching textures or shaders.
 | `enabled` | `true` | Master switch |
 | `distance` | `64` | Entities farther than this (blocks) are not rendered. Range 16-192 |
 | `cullPlayers` | `false` | Also cull other players |
+| `disableVsync` | `false` | Force EGL swap interval 0 to remove the vsync frame cap. May cause tearing |
 | `logStats` | `false` | Log kept/culled counts every 5 seconds |
 
 ## How it works

@@ -1,6 +1,6 @@
 format = 4
 id = "github.com/Rizkygamers/leviboost"
-version = "0.1.8"
+version = "0.1.9"
 
 [info]
 name = "LeviBoost"

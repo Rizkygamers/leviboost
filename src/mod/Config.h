@@ -12,6 +12,7 @@ struct ModConfig {
     int distance = 64;
     bool cullPlayers = false;
     bool cullBehind = true;
+    bool disableVsync = false;
     bool logStats = false;
 };
 
@@ -42,6 +43,10 @@ template <> struct pl::config::Schema<leviboost::ModConfig> {
             return {.title = "Cull Behind Camera",
                     .description =
                         "Skip entities entirely behind the camera. Nothing visible is removed."};
+        if (name == "disableVsync")
+            return {.title = "Disable VSync",
+                    .description = "Force EGL swap interval to 0 to remove the vsync frame cap. "
+                                   "May cause screen tearing."};
         if (name == "logStats")
             return {.title = "Log Stats",
                     .description = "Log how many entities are culled every few seconds."};

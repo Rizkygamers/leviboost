@@ -47,8 +47,48 @@ UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
 std::atomic<bool> g_cullBehind{true};
+std::atomic<bool> g_disableVsync{false};
 std::atomic<bool> g_logStats{false};
 std::atomic<int> g_capBlocks{64};
+std::atomic<std::uint64_t> g_renderFrames{0};
+std::atomic<bool> g_loggedVsync{false};
+
+void logLine(const std::string &line);
+
+using EglGetCurrentDisplayFn = void *(*)();
+using EglSwapIntervalFn = int (*)(void *, int);
+
+EglGetCurrentDisplayFn g_eglGetCurrentDisplay = nullptr;
+EglSwapIntervalFn g_eglSwapInterval = nullptr;
+
+bool resolveEgl() {
+    if (g_eglGetCurrentDisplay && g_eglSwapInterval) return true;
+    void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!egl) egl = dlopen("libEGL.so", RTLD_NOW);
+    if (!egl) return false;
+    g_eglGetCurrentDisplay =
+        reinterpret_cast<EglGetCurrentDisplayFn>(dlsym(egl, "eglGetCurrentDisplay"));
+    g_eglSwapInterval = reinterpret_cast<EglSwapIntervalFn>(dlsym(egl, "eglSwapInterval"));
+    return g_eglGetCurrentDisplay && g_eglSwapInterval;
+}
+
+// Called once per world frame. Re-applies swap interval 0 periodically in case
+// the game resets it (e.g. after changing video settings).
+void applyVsyncOverride() {
+    if (!g_disableVsync.load(std::memory_order_relaxed)) return;
+    const auto frame = g_renderFrames.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (frame != 1 && (frame % 120) != 0) return;
+    if (!resolveEgl()) {
+        if (!g_loggedVsync.exchange(true))
+            logLine("vsync override unavailable (libEGL missing)");
+        return;
+    }
+    void *display = g_eglGetCurrentDisplay();
+    if (!display) return;
+    if (g_eglSwapInterval(display, 0) != 0) {
+        if (!g_loggedVsync.exchange(true)) logLine("vsync disabled (swap interval 0)");
+    }
+}
 
 std::atomic<bool> g_cameraValid{false};
 std::atomic<float> g_camX{0.0f};
@@ -324,6 +364,7 @@ void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     g_worldRenderDepth.fetch_add(1, std::memory_order_relaxed);
     if (g_origRenderLevel) g_origRenderLevel(levelRenderer, screenContext, view);
     g_worldRenderDepth.fetch_sub(1, std::memory_order_relaxed);
+    applyVsyncOverride();
 
     if (!g_loggedWorldRender.exchange(true)) {
         if (g_logger) g_logger->info("world render hook is running");
@@ -454,9 +495,11 @@ bool LeviBoostMod::load() {
     mConfig = mConfigFile->value();
 
     g_logPath = (self.getDataDir() / "leviboost.log").string();
-    logLine(fmt::format("loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} logStats={})",
-                        self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance,
-                        mConfig.cullPlayers, mConfig.cullBehind, mConfig.logStats));
+    logLine(fmt::format(
+        "loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} disableVsync={} "
+        "logStats={})",
+        self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance, mConfig.cullPlayers,
+        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats));
 
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
@@ -507,6 +550,7 @@ void LeviBoostMod::publishConfig() {
     g_cullEnabled.store(mConfig.enabled, std::memory_order_relaxed);
     g_cullPlayers.store(mConfig.cullPlayers, std::memory_order_relaxed);
     g_cullBehind.store(mConfig.cullBehind, std::memory_order_relaxed);
+    g_disableVsync.store(mConfig.disableVsync, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
 }
