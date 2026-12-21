@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <link.h>
 #include <fmt/format.h>
 #include <mutex>
 #include <string>
@@ -126,6 +127,34 @@ pl::log::Logger *g_logger = nullptr;
 // pulling logcat. Only a handful of lines per session are written.
 std::mutex g_logMutex;
 std::string g_logPath;
+
+void dumpMinecraftLibrary() {
+    if (g_logPath.empty()) return;
+    std::string found;
+    dl_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *data) -> int {
+            if (info->dlpi_name && std::string(info->dlpi_name).find("libminecraftpe.so") !=
+                                       std::string::npos) {
+                *static_cast<std::string *>(data) = info->dlpi_name;
+                return 1;
+            }
+            return 0;
+        },
+        &found);
+    if (found.empty()) {
+        logLine("dump: libminecraftpe path not found");
+        return;
+    }
+    const auto outPath = std::filesystem::path(g_logPath).parent_path() / "mcpe_dump.bin";
+    std::ifstream in(found, std::ios::binary);
+    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+    if (!in || !out) {
+        logLine(fmt::format("dump: open failed in={} out={}", in.is_open(), out.is_open()));
+        return;
+    }
+    out << in.rdbuf();
+    logLine(fmt::format("dump: wrote {} bytes from {}", std::filesystem::file_size(outPath), found));
+}
 
 void logLine(const std::string &line) {
     if (g_logPath.empty()) return;
@@ -764,6 +793,7 @@ bool LeviBoostMod::installHooks() {
         logLine("libEGL symbols missing");
     }
 
+    dumpMinecraftLibrary();
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
