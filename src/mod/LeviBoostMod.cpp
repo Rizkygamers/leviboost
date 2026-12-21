@@ -27,13 +27,6 @@ using ActorRenderFn = void (*)(void *self, void *renderContext, void *actor, voi
                                void *rotation, void *extra, int flag);
 using ActorIsPlayerFn = bool (*)(void *actor);
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *component, void *player);
-using SetupFogPlayerFn = void (*)(void *_this, void *screenContext, float a3);
-// x1 packs the requested chunk radius in the low 32 bits and the max-radius
-// byte in bits 32-39.
-using RequestChunkRadiusCtorFn = void (*)(void *self, std::uint64_t radiusAndMax);
-using ChunkRadiusUpdatedCtorFn = void (*)(void *self, int radius);
-using ChunkRadiusUpdateFn = void (*)(void *self, int requested, int extra);
-using MaxChunkRadiusFn = int (*)(void *self);
 
 struct Vec3f {
     float x;
@@ -50,11 +43,6 @@ RenderLevelFn g_origRenderLevel = nullptr;
 ActorRenderFn g_origActorRender = nullptr;
 ActorIsPlayerFn g_actorIsPlayer = nullptr;
 UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
-SetupFogPlayerFn g_origSetupFogPlayer = nullptr;
-RequestChunkRadiusCtorFn g_origRequestChunkRadiusCtor = nullptr;
-ChunkRadiusUpdatedCtorFn g_origChunkRadiusUpdatedCtor = nullptr;
-ChunkRadiusUpdateFn g_origChunkRadiusUpdate = nullptr;
-MaxChunkRadiusFn g_origMaxChunkRadius = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
@@ -62,14 +50,6 @@ std::atomic<bool> g_cullBehind{true};
 std::atomic<bool> g_disableVsync{false};
 std::atomic<bool> g_logStats{false};
 std::atomic<int> g_capBlocks{64};
-std::atomic<float> g_fogScale{1.0f};
-std::atomic<bool> g_loggedFog{false};
-std::atomic<int> g_renderDistance{0};
-std::atomic<bool> g_loggedRadius{false};
-std::atomic<bool> g_loggedGranted{false};
-std::atomic<bool> g_loggedServerRadius{false};
-std::atomic<bool> g_loggedOptionDump{false};
-std::atomic<bool> g_loggedMaxRadius{false};
 void logLine(const std::string &line);
 
 using EglSwapBuffersFn = int (*)(void *, void *);
@@ -373,185 +353,6 @@ void maybeLogStats() {
                         culled, behind, cap));
 }
 
-void requestChunkRadiusCtorDetour(void *self, std::uint64_t radiusAndMax) {
-    const int radius = g_renderDistance.load(std::memory_order_relaxed);
-    if (radius > 0) {
-        radiusAndMax = (radiusAndMax & 0xffffffff00000000ull) |
-                       static_cast<std::uint32_t>(
-                           std::clamp(radius, 2, 64));
-        if (!g_loggedRadius.exchange(true)) {
-            if (g_logger) g_logger->info("render distance requested: {} chunks", radius);
-            logLine(fmt::format("render distance requested: {} chunks", radius));
-        }
-    }
-    if (g_origRequestChunkRadiusCtor) g_origRequestChunkRadiusCtor(self, radiusAndMax);
-}
-
-void chunkRadiusUpdatedCtorDetour(void *self, int radius) {
-    if (!g_loggedGranted.exchange(true)) {
-        if (g_logger) g_logger->info("server granted chunk radius: {}", radius);
-        logLine(fmt::format("server granted chunk radius: {}", radius));
-    }
-    if (g_origChunkRadiusUpdatedCtor) g_origChunkRadiusUpdatedCtor(self, radius);
-}
-
-int maxChunkRadiusDetour(void *self) {
-    const int orig = g_origMaxChunkRadius ? g_origMaxChunkRadius(self) : 0;
-    const int rd = g_renderDistance.load(std::memory_order_relaxed);
-    if (!g_loggedMaxRadius.exchange(true)) {
-        std::string chain = fmt::format("client max chunk radius: orig {} self 0x{:x}", orig,
-                                        reinterpret_cast<std::uintptr_t>(self));
-        if (self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
-            auto *p = reinterpret_cast<std::uintptr_t *>(self);
-            void *obj = reinterpret_cast<void *>(p[0xcc0 / 8]);
-            chain += fmt::format(" cc0 0x{:x}", reinterpret_cast<std::uintptr_t>(obj));
-            if (obj && (reinterpret_cast<std::uintptr_t>(obj) & 7) == 0) {
-                void **vt = *reinterpret_cast<void ***>(obj);
-                chain += fmt::format(" vt 0x{:x}", reinterpret_cast<std::uintptr_t>(vt));
-                if (vt) {
-                    using GetObjFn = void *(*)(void *);
-                    auto getObj = reinterpret_cast<GetObjFn>(
-                        *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(vt) + 0x4a8));
-                    if (getObj) {
-                        void *obj2 = getObj(obj);
-                        chain += fmt::format(" obj2 0x{:x}", reinterpret_cast<std::uintptr_t>(obj2));
-                        if (obj2 && (reinterpret_cast<std::uintptr_t>(obj2) & 7) == 0) {
-                            void **vt2 = *reinterpret_cast<void ***>(obj2);
-                            chain += fmt::format(" vt2 0x{:x}", reinterpret_cast<std::uintptr_t>(vt2));
-                            if (vt2) {
-                                auto getInt = reinterpret_cast<MaxChunkRadiusFn>(
-                                    *reinterpret_cast<void **>(
-                                        reinterpret_cast<std::uintptr_t>(vt2) + 0x68));
-                                if (getInt) chain += fmt::format(" int {}", getInt(obj2));
-                            }
-                            auto *data = reinterpret_cast<std::uintptr_t *>(
-                                reinterpret_cast<std::uintptr_t>(obj2) + 0x1ac8);
-                            chain += fmt::format(" data 0x{:x}", *data);
-                            if (*data & 3) {
-                                // not an int array
-                            } else if (*data > 0x1000) {
-                                int *field = reinterpret_cast<int *>(*data - 4);
-                                chain += fmt::format(" field {}", *field);
-                                if (rd > 0 && *field >= 0 && *field < 4096) {
-                                    *field = std::clamp(rd, 5, 64);
-                                    chain += fmt::format("->{}", *field);
-                                }
-                            }
-                            std::string dump;
-                            for (std::size_t off = 0x1a00; off < 0x1b40; off += 4) {
-                                const int v = *reinterpret_cast<int *>(
-                                    reinterpret_cast<std::uintptr_t>(obj2) + off);
-                                if (v != 0) dump += fmt::format("{:x}={} ", off, v);
-                            }
-                            logLine("opt2 dump " + dump);
-                        }
-                    }
-                }
-            }
-        }
-        logLine(chain);
-    }
-    if (rd > 0 && orig >= 0 && orig < 4096) {
-        const int target = std::clamp(rd, 5, 64);
-        if (self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
-            auto *p = reinterpret_cast<std::uintptr_t *>(self);
-            void *obj = reinterpret_cast<void *>(p[0xcc0 / 8]);
-            if (obj && (reinterpret_cast<std::uintptr_t>(obj) & 7) == 0) {
-                void **vt = *reinterpret_cast<void ***>(obj);
-                if (vt) {
-                    using GetObjFn = void *(*)(void *);
-                    auto getObj = reinterpret_cast<GetObjFn>(
-                        *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(vt) + 0x4a8));
-                    void *obj2 = getObj ? getObj(obj) : nullptr;
-                    if (obj2 && (reinterpret_cast<std::uintptr_t>(obj2) & 7) == 0) {
-                        auto *data = reinterpret_cast<std::uintptr_t *>(
-                            reinterpret_cast<std::uintptr_t>(obj2) + 0x1ac8);
-                        if (!(*data & 3) && *data > 0x1000) {
-                            int *field = reinterpret_cast<int *>(*data - 4);
-                            if (*field >= 0 && *field < 4096) *field = target;
-                        }
-                    }
-                }
-            }
-        }
-        return target;
-    }
-    return orig;
-}
-
-void chunkRadiusUpdateDetour(void *self, int requested, int extra) {
-    const int rd = g_renderDistance.load(std::memory_order_relaxed);
-    if (rd > 0 && self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
-        auto *maxBase = reinterpret_cast<int *>(reinterpret_cast<std::uintptr_t>(self) + 0xd10);
-        const int curMax = *maxBase;
-        if (curMax >= 0 && curMax < 4096) {
-            if (curMax < rd) *maxBase = rd;
-            if (requested < rd) requested = rd;
-            if (!g_loggedServerRadius.exchange(true)) {
-                const auto line = fmt::format(
-                    "server chunk radius: max {}->{} requested {} extra {}", curMax, *maxBase,
-                    requested, extra);
-                if (g_logger) g_logger->info("{}", line);
-                logLine(line);
-            }
-        }
-    }
-    if (!g_loggedOptionDump.exchange(true) && self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
-        auto *p = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(self) + 0x1f0);
-        if (p && (reinterpret_cast<std::uintptr_t>(p) & 7) == 0) {
-            auto *vt = *reinterpret_cast<void **>(p);
-            if (vt) {
-                using GetterFn = void *(*)(void *);
-                auto getter = reinterpret_cast<GetterFn>(
-                    *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(vt) + 0x570));
-                if (getter) {
-                    void *options = getter(p);
-                    if (options && (reinterpret_cast<std::uintptr_t>(options) & 7) == 0) {
-                        std::string dump;
-                        for (std::size_t off = 0; off < 0x600; off += 4) {
-                            const int v = *reinterpret_cast<int *>(
-                                reinterpret_cast<std::uintptr_t>(options) + off);
-                            if (v != 0) {
-                                dump += fmt::format("{:x}={} ", off, v);
-                                if (dump.size() > 2800) {
-                                    logLine("optdump " + dump);
-                                    dump.clear();
-                                }
-                            }
-                        }
-                        if (!dump.empty()) logLine("optdump " + dump);
-                        logLine(fmt::format("optptr 0x{:x}", reinterpret_cast<std::uintptr_t>(options)));
-                    }
-                }
-            }
-        }
-    }
-    if (g_origChunkRadiusUpdate) g_origChunkRadiusUpdate(self, requested, extra);
-}
-
-void setupFogPlayerDetour(void *_this, void *screenContext, float a3) {
-    if (g_origSetupFogPlayer) g_origSetupFogPlayer(_this, screenContext, a3);
-    const float scale = g_fogScale.load(std::memory_order_relaxed);
-    if (scale <= 1.001f || !_this || (reinterpret_cast<std::uintptr_t>(_this) & 7) != 0) return;
-    const auto base = reinterpret_cast<std::uintptr_t>(_this);
-    auto *start = reinterpret_cast<float *>(base + offsets::kBaseFogStart);
-    auto *end = reinterpret_cast<float *>(base + offsets::kBaseFogEnd);
-    auto *density = reinterpret_cast<float *>(base + offsets::kFogDensityMax);
-    const float s = *start, e = *end, d = *density;
-    if (!std::isfinite(s) || !std::isfinite(e) || !std::isfinite(d) || s <= 0.0f || e <= 0.0f ||
-        s > 1.0e7f || e > 1.0e7f || d < 0.0f || d > 1.0f)
-        return;
-    *start = std::min(s * scale, 1.0e8f);
-    *end = std::min(e * scale, 1.0e8f);
-    *density = d / scale;
-    if (!g_loggedFog.exchange(true)) {
-        if (g_logger) g_logger->info("fog scaled x{:.1f} start {:.0f}->{:.0f} end {:.0f}->{:.0f}",
-                                     scale, s, *start, e, *end);
-        logLine(fmt::format("fog scaled x{:.1f} start={:.0f}->{:.0f} end={:.0f}->{:.0f}", scale, s,
-                            *start, e, *end));
-    }
-}
-
 void renderLevelDetour(void *levelRenderer, void *screenContext, void *view) {
     g_worldRenderDepth.fetch_add(1, std::memory_order_relaxed);
     if (g_origRenderLevel) g_origRenderLevel(levelRenderer, screenContext, view);
@@ -688,10 +489,9 @@ bool LeviBoostMod::load() {
     g_logPath = (self.getDataDir() / "leviboost.log").string();
     logLine(fmt::format(
         "loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} disableVsync={} "
-        "fogScale={} renderDistance={} logStats={})",
+        "logStats={})",
         self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance, mConfig.cullPlayers,
-        mConfig.cullBehind, mConfig.disableVsync, mConfig.fogScale, mConfig.renderDistance,
-        mConfig.logStats));
+        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats));
 
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
@@ -745,8 +545,6 @@ void LeviBoostMod::publishConfig() {
     g_disableVsync.store(mConfig.disableVsync, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
-    g_fogScale.store(std::clamp(mConfig.fogScale, 1.0f, 16.0f), std::memory_order_relaxed);
-    g_renderDistance.store(std::clamp(mConfig.renderDistance, 0, 64), std::memory_order_relaxed);
 }
 
 bool LeviBoostMod::tryInstall() {
@@ -794,29 +592,13 @@ bool LeviBoostMod::installHooks() {
     const auto updatePlayerFromCamera =
         pl::memory::resolveSignature(sig::kUpdatePlayerFromCamera, sig::kMinecraftLibrary);
 
-    const auto setupFogPlayer =
-        pl::memory::resolveSignature(sig::kSetupFogPlayer, sig::kMinecraftLibrary);
-
-    const auto requestChunkRadiusCtor =
-        pl::memory::resolveSignature(sig::kRequestChunkRadiusCtor, sig::kMinecraftLibrary);
-
-    const auto chunkRadiusUpdatedCtor = pl::memory::resolveSignature(
-        sig::kChunkRadiusUpdatedCtor, sig::kMinecraftLibrary);
-    const auto chunkRadiusUpdate =
-        pl::memory::resolveSignature(sig::kChunkRadiusUpdate, sig::kMinecraftLibrary);
-    const auto maxChunkRadius =
-        pl::memory::resolveSignature(sig::kMaxChunkRadiusGetter, sig::kMinecraftLibrary);
-
-    logger.info(
-        "signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x} fog={:#x} "
-        "chunkRadius={:#x}",
-        renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
-        updatePlayerFromCamera, setupFogPlayer, requestChunkRadiusCtor);
+    logger.info("signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x}",
+                renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
+                updatePlayerFromCamera);
     logLine(fmt::format(
-        "signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x} camera=0x{:x} "
-        "fog=0x{:x} chunkRadius=0x{:x}",
+        "signatures: renderLevel=0x{:x} actorRender=0x{:x}{} isPlayer=0x{:x} camera=0x{:x}",
         renderLevel, actorRender, actorRenderViaBody ? " (body)" : "", actorIsPlayer,
-        updatePlayerFromCamera, setupFogPlayer, requestChunkRadiusCtor));
+        updatePlayerFromCamera));
 
     if (!renderLevel || !actorRender) {
         logger.error("Signature scan failed (renderLevel={:#x}, actorRender={:#x})", renderLevel,
@@ -866,87 +648,6 @@ bool LeviBoostMod::installHooks() {
         logger.warn("UpdatePlayerFromCamera signature missing, backface culling stays off");
     }
 
-    // Optional: fog distance scaling.
-    if (setupFogPlayer) {
-        mFogHook.emplace(reinterpret_cast<void *>(setupFogPlayer),
-                         reinterpret_cast<void *>(&setupFogPlayerDetour),
-                         reinterpret_cast<void **>(&g_origSetupFogPlayer));
-        if (mFogHook->installed()) {
-            logger.info("fog hook installed");
-            logLine("fog hook installed");
-        } else {
-            mFogHook.reset();
-            g_origSetupFogPlayer = nullptr;
-            logger.warn("Failed to hook SetupFogPlayer, fog stays vanilla");
-            logLine("fog hook failed");
-        }
-    } else {
-        logger.warn("SetupFogPlayer signature missing, fog stays vanilla");
-        logLine("fog signature missing");
-    }
-
-    // Optional: override the chunk radius requested from the (local) server.
-    if (requestChunkRadiusCtor) {
-        mChunkRadiusHook.emplace(reinterpret_cast<void *>(requestChunkRadiusCtor),
-                                 reinterpret_cast<void *>(&requestChunkRadiusCtorDetour),
-                                 reinterpret_cast<void **>(&g_origRequestChunkRadiusCtor));
-        if (mChunkRadiusHook->installed()) {
-            logger.info("chunk radius hook installed");
-            logLine("chunk radius hook installed");
-        } else {
-            mChunkRadiusHook.reset();
-            g_origRequestChunkRadiusCtor = nullptr;
-            logger.warn("Failed to hook RequestChunkRadiusPacket, distance stays vanilla");
-            logLine("chunk radius hook failed");
-        }
-    } else {
-        logger.warn("RequestChunkRadius signature missing, distance stays vanilla");
-        logLine("chunk radius signature missing");
-    }
-
-    if (chunkRadiusUpdatedCtor) {
-        mChunkRadiusUpdatedHook.emplace(reinterpret_cast<void *>(chunkRadiusUpdatedCtor),
-                                        reinterpret_cast<void *>(&chunkRadiusUpdatedCtorDetour),
-                                        reinterpret_cast<void **>(&g_origChunkRadiusUpdatedCtor));
-        if (!mChunkRadiusUpdatedHook->installed()) {
-            mChunkRadiusUpdatedHook.reset();
-            g_origChunkRadiusUpdatedCtor = nullptr;
-            logger.warn("Failed to hook ChunkRadiusUpdatedPacket");
-        } else {
-            logLine("chunk radius grant hook installed");
-        }
-    } else {
-        logLine("chunk radius grant signature missing");
-    }
-    if (chunkRadiusUpdate) {
-        mChunkRadiusUpdateHook.emplace(reinterpret_cast<void *>(chunkRadiusUpdate),
-                                       reinterpret_cast<void *>(&chunkRadiusUpdateDetour),
-                                       reinterpret_cast<void **>(&g_origChunkRadiusUpdate));
-        if (!mChunkRadiusUpdateHook->installed()) {
-            mChunkRadiusUpdateHook.reset();
-            g_origChunkRadiusUpdate = nullptr;
-            logger.warn("Failed to hook chunk radius server handler");
-        } else {
-            logLine("chunk radius server hook installed");
-        }
-    } else {
-        logLine("chunk radius server signature missing");
-    }
-    if (maxChunkRadius) {
-        mMaxChunkRadiusHook.emplace(reinterpret_cast<void *>(maxChunkRadius),
-                                    reinterpret_cast<void *>(&maxChunkRadiusDetour),
-                                    reinterpret_cast<void **>(&g_origMaxChunkRadius));
-        if (mMaxChunkRadiusHook->installed()) {
-            logLine(fmt::format("max chunk radius hook installed 0x{:x}", maxChunkRadius));
-        } else {
-            mMaxChunkRadiusHook.reset();
-            g_origMaxChunkRadius = nullptr;
-            logLine("max chunk radius hook failed");
-        }
-    } else {
-        logLine("max chunk radius signature missing");
-    }
-
     // Optional: vsync override via the system EGL library.
     if (resolveEgl()) {
         mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
@@ -981,21 +682,11 @@ void LeviBoostMod::teardown() {
     const std::lock_guard lock(mInstallMutex);
     mEglSwapHook.reset();
     mUpdatePlayerCameraHook.reset();
-    mFogHook.reset();
-    mChunkRadiusHook.reset();
-    mChunkRadiusUpdatedHook.reset();
-    mChunkRadiusUpdateHook.reset();
-    mMaxChunkRadiusHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
     g_origEglSwapBuffers = nullptr;
     g_origUpdatePlayerFromCamera = nullptr;
-    g_origSetupFogPlayer = nullptr;
-    g_origRequestChunkRadiusCtor = nullptr;
-    g_origChunkRadiusUpdatedCtor = nullptr;
-    g_origChunkRadiusUpdate = nullptr;
-    g_origMaxChunkRadius = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     g_cameraValid.store(false, std::memory_order_relaxed);
