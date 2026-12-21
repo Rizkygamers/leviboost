@@ -60,6 +60,18 @@ inline constexpr std::string_view kRequestChunkRadiusCtor =
     "28 00 80 52 1F FC 01 A9 00 04 00 FD 1F 28 00 B9 01 C0 02 F8 08 34 00 B9 "
     "C0 03 5F D6";
 
+// ChunkRadiusUpdatedPacket constructor taking the granted radius (w1).
+inline constexpr std::string_view kChunkRadiusUpdatedCtor =
+    "A8 19 FB F0 1F 20 00 79 00 FD 42 FD 68 E4 03 F0 08 21 39 91 08 00 00 F9 "
+    "28 00 80 52 1F FC 01 A9 00 04 00 FD 1F 04 05 29 08 30 00 B9 C0 03 5F D6";
+
+// Server-side handler that clamps the requested chunk radius and sends
+// ChunkRadiusUpdatedPacket (this+0xd10 = max radius).
+inline constexpr std::string_view kChunkRadiusUpdate =
+    "FF C3 01 D1 FD 7B 04 A9 F5 2B 00 F9 F4 4F 06 A9 FD 03 01 91 55 D0 3B "
+    "D5 A9 00 80 52 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 08 10 4D B9 01 2C "
+    "0D B9";
+
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 
 } // namespace leviboost::sig

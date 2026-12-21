@@ -8,7 +8,6 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
-#include <link.h>
 #include <fmt/format.h>
 #include <mutex>
 #include <string>
@@ -32,6 +31,8 @@ using SetupFogPlayerFn = void (*)(void *_this, void *screenContext, float a3);
 // x1 packs the requested chunk radius in the low 32 bits and the max-radius
 // byte in bits 32-39.
 using RequestChunkRadiusCtorFn = void (*)(void *self, std::uint64_t radiusAndMax);
+using ChunkRadiusUpdatedCtorFn = void (*)(void *self, int radius);
+using ChunkRadiusUpdateFn = void (*)(void *self, int requested, int extra);
 
 struct Vec3f {
     float x;
@@ -50,6 +51,8 @@ ActorIsPlayerFn g_actorIsPlayer = nullptr;
 UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
 SetupFogPlayerFn g_origSetupFogPlayer = nullptr;
 RequestChunkRadiusCtorFn g_origRequestChunkRadiusCtor = nullptr;
+ChunkRadiusUpdatedCtorFn g_origChunkRadiusUpdatedCtor = nullptr;
+ChunkRadiusUpdateFn g_origChunkRadiusUpdate = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
@@ -61,6 +64,8 @@ std::atomic<float> g_fogScale{1.0f};
 std::atomic<bool> g_loggedFog{false};
 std::atomic<int> g_renderDistance{0};
 std::atomic<bool> g_loggedRadius{false};
+std::atomic<bool> g_loggedGranted{false};
+std::atomic<bool> g_loggedServerRadius{false};
 void logLine(const std::string &line);
 
 using EglSwapBuffersFn = int (*)(void *, void *);
@@ -127,34 +132,6 @@ pl::log::Logger *g_logger = nullptr;
 // pulling logcat. Only a handful of lines per session are written.
 std::mutex g_logMutex;
 std::string g_logPath;
-
-void dumpMinecraftLibrary() {
-    if (g_logPath.empty()) return;
-    std::string found;
-    dl_iterate_phdr(
-        [](dl_phdr_info *info, size_t, void *data) -> int {
-            if (info->dlpi_name && std::string(info->dlpi_name).find("libminecraftpe.so") !=
-                                       std::string::npos) {
-                *static_cast<std::string *>(data) = info->dlpi_name;
-                return 1;
-            }
-            return 0;
-        },
-        &found);
-    if (found.empty()) {
-        logLine("dump: libminecraftpe path not found");
-        return;
-    }
-    const auto outPath = std::filesystem::path(g_logPath).parent_path() / "mcpe_dump.bin";
-    std::ifstream in(found, std::ios::binary);
-    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
-    if (!in || !out) {
-        logLine(fmt::format("dump: open failed in={} out={}", in.is_open(), out.is_open()));
-        return;
-    }
-    out << in.rdbuf();
-    logLine(fmt::format("dump: wrote {} bytes from {}", std::filesystem::file_size(outPath), found));
-}
 
 void logLine(const std::string &line) {
     if (g_logPath.empty()) return;
@@ -404,6 +381,34 @@ void requestChunkRadiusCtorDetour(void *self, std::uint64_t radiusAndMax) {
         }
     }
     if (g_origRequestChunkRadiusCtor) g_origRequestChunkRadiusCtor(self, radiusAndMax);
+}
+
+void chunkRadiusUpdatedCtorDetour(void *self, int radius) {
+    if (!g_loggedGranted.exchange(true)) {
+        if (g_logger) g_logger->info("server granted chunk radius: {}", radius);
+        logLine(fmt::format("server granted chunk radius: {}", radius));
+    }
+    if (g_origChunkRadiusUpdatedCtor) g_origChunkRadiusUpdatedCtor(self, radius);
+}
+
+void chunkRadiusUpdateDetour(void *self, int requested, int extra) {
+    const int rd = g_renderDistance.load(std::memory_order_relaxed);
+    if (rd > 0 && self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
+        auto *maxBase = reinterpret_cast<int *>(reinterpret_cast<std::uintptr_t>(self) + 0xd10);
+        const int curMax = *maxBase;
+        if (curMax >= 0 && curMax < 4096) {
+            if (curMax < rd) *maxBase = rd;
+            if (requested < rd) requested = rd;
+            if (!g_loggedServerRadius.exchange(true)) {
+                const auto line = fmt::format(
+                    "server chunk radius: max {}->{} requested {} extra {}", curMax, *maxBase,
+                    requested, extra);
+                if (g_logger) g_logger->info("{}", line);
+                logLine(line);
+            }
+        }
+    }
+    if (g_origChunkRadiusUpdate) g_origChunkRadiusUpdate(self, requested, extra);
 }
 
 void setupFogPlayerDetour(void *_this, void *screenContext, float a3) {
@@ -677,6 +682,11 @@ bool LeviBoostMod::installHooks() {
     const auto requestChunkRadiusCtor =
         pl::memory::resolveSignature(sig::kRequestChunkRadiusCtor, sig::kMinecraftLibrary);
 
+    const auto chunkRadiusUpdatedCtor = pl::memory::resolveSignature(
+        sig::kChunkRadiusUpdatedCtor, sig::kMinecraftLibrary);
+    const auto chunkRadiusUpdate =
+        pl::memory::resolveSignature(sig::kChunkRadiusUpdate, sig::kMinecraftLibrary);
+
     logger.info(
         "signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x} fog={:#x} "
         "chunkRadius={:#x}",
@@ -774,6 +784,35 @@ bool LeviBoostMod::installHooks() {
         logLine("chunk radius signature missing");
     }
 
+    if (chunkRadiusUpdatedCtor) {
+        mChunkRadiusUpdatedHook.emplace(reinterpret_cast<void *>(chunkRadiusUpdatedCtor),
+                                        reinterpret_cast<void *>(&chunkRadiusUpdatedCtorDetour),
+                                        reinterpret_cast<void **>(&g_origChunkRadiusUpdatedCtor));
+        if (!mChunkRadiusUpdatedHook->installed()) {
+            mChunkRadiusUpdatedHook.reset();
+            g_origChunkRadiusUpdatedCtor = nullptr;
+            logger.warn("Failed to hook ChunkRadiusUpdatedPacket");
+        } else {
+            logLine("chunk radius grant hook installed");
+        }
+    } else {
+        logLine("chunk radius grant signature missing");
+    }
+    if (chunkRadiusUpdate) {
+        mChunkRadiusUpdateHook.emplace(reinterpret_cast<void *>(chunkRadiusUpdate),
+                                       reinterpret_cast<void *>(&chunkRadiusUpdateDetour),
+                                       reinterpret_cast<void **>(&g_origChunkRadiusUpdate));
+        if (!mChunkRadiusUpdateHook->installed()) {
+            mChunkRadiusUpdateHook.reset();
+            g_origChunkRadiusUpdate = nullptr;
+            logger.warn("Failed to hook chunk radius server handler");
+        } else {
+            logLine("chunk radius server hook installed");
+        }
+    } else {
+        logLine("chunk radius server signature missing");
+    }
+
     // Optional: vsync override via the system EGL library.
     if (resolveEgl()) {
         mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
@@ -793,7 +832,6 @@ bool LeviBoostMod::installHooks() {
         logLine("libEGL symbols missing");
     }
 
-    dumpMinecraftLibrary();
     publishConfig();
     mInstalled.store(true, std::memory_order_release);
     const auto cap = g_capBlocks.load(std::memory_order_relaxed);
@@ -811,6 +849,8 @@ void LeviBoostMod::teardown() {
     mUpdatePlayerCameraHook.reset();
     mFogHook.reset();
     mChunkRadiusHook.reset();
+    mChunkRadiusUpdatedHook.reset();
+    mChunkRadiusUpdateHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
@@ -818,6 +858,8 @@ void LeviBoostMod::teardown() {
     g_origUpdatePlayerFromCamera = nullptr;
     g_origSetupFogPlayer = nullptr;
     g_origRequestChunkRadiusCtor = nullptr;
+    g_origChunkRadiusUpdatedCtor = nullptr;
+    g_origChunkRadiusUpdate = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     g_cameraValid.store(false, std::memory_order_relaxed);
