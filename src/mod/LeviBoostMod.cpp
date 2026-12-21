@@ -444,7 +444,31 @@ int maxChunkRadiusDetour(void *self) {
         }
         logLine(chain);
     }
-    if (rd > 0 && orig >= 0 && orig < 4096) return std::clamp(rd, 5, 64);
+    if (rd > 0 && orig >= 0 && orig < 4096) {
+        const int target = std::clamp(rd, 5, 64);
+        if (self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
+            auto *p = reinterpret_cast<std::uintptr_t *>(self);
+            void *obj = reinterpret_cast<void *>(p[0xcc0 / 8]);
+            if (obj && (reinterpret_cast<std::uintptr_t>(obj) & 7) == 0) {
+                void **vt = *reinterpret_cast<void ***>(obj);
+                if (vt) {
+                    using GetObjFn = void *(*)(void *);
+                    auto getObj = reinterpret_cast<GetObjFn>(
+                        *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(vt) + 0x4a8));
+                    void *obj2 = getObj ? getObj(obj) : nullptr;
+                    if (obj2 && (reinterpret_cast<std::uintptr_t>(obj2) & 7) == 0) {
+                        auto *data = reinterpret_cast<std::uintptr_t *>(
+                            reinterpret_cast<std::uintptr_t>(obj2) + 0x1ac8);
+                        if (!(*data & 3) && *data > 0x1000) {
+                            int *field = reinterpret_cast<int *>(*data - 4);
+                            if (*field >= 0 && *field < 4096) *field = target;
+                        }
+                    }
+                }
+            }
+        }
+        return target;
+    }
     return orig;
 }
 
