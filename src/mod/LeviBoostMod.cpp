@@ -424,6 +424,19 @@ int maxChunkRadiusDetour(void *self) {
                                         reinterpret_cast<std::uintptr_t>(vt2) + 0x68));
                                 if (getInt) chain += fmt::format(" int {}", getInt(obj2));
                             }
+                            auto *data = reinterpret_cast<std::uintptr_t *>(
+                                reinterpret_cast<std::uintptr_t>(obj2) + 0x1ac8);
+                            chain += fmt::format(" data 0x{:x}", *data);
+                            if (*data & 3) {
+                                // not an int array
+                            } else if (*data > 0x1000) {
+                                int *field = reinterpret_cast<int *>(*data - 4);
+                                chain += fmt::format(" field {}", *field);
+                                if (rd > 0 && *field >= 0 && *field < 4096) {
+                                    *field = std::clamp(rd, 5, 64);
+                                    chain += fmt::format("->{}", *field);
+                                }
+                            }
                         }
                     }
                 }
