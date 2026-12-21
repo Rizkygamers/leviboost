@@ -72,10 +72,6 @@ inline constexpr std::string_view kChunkRadiusUpdate =
     "D5 A9 00 80 52 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 08 10 4D B9 01 2C "
     "0D B9";
 
-// Options render-distance getter: returns the chunk radius stored at +0x330.
-inline constexpr std::string_view kGetRenderDistance =
-    "00 30 43 B9 C0 03 5F D6 FD 7B BF A9 FD 03 00 91";
-
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 
 } // namespace leviboost::sig

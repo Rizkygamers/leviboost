@@ -33,7 +33,6 @@ using SetupFogPlayerFn = void (*)(void *_this, void *screenContext, float a3);
 using RequestChunkRadiusCtorFn = void (*)(void *self, std::uint64_t radiusAndMax);
 using ChunkRadiusUpdatedCtorFn = void (*)(void *self, int radius);
 using ChunkRadiusUpdateFn = void (*)(void *self, int requested, int extra);
-using GetRenderDistanceFn = int (*)(void *self);
 
 struct Vec3f {
     float x;
@@ -54,7 +53,6 @@ SetupFogPlayerFn g_origSetupFogPlayer = nullptr;
 RequestChunkRadiusCtorFn g_origRequestChunkRadiusCtor = nullptr;
 ChunkRadiusUpdatedCtorFn g_origChunkRadiusUpdatedCtor = nullptr;
 ChunkRadiusUpdateFn g_origChunkRadiusUpdate = nullptr;
-GetRenderDistanceFn g_origGetRenderDistance = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
@@ -68,7 +66,7 @@ std::atomic<int> g_renderDistance{0};
 std::atomic<bool> g_loggedRadius{false};
 std::atomic<bool> g_loggedGranted{false};
 std::atomic<bool> g_loggedServerRadius{false};
-std::atomic<bool> g_loggedOptionRadius{false};
+std::atomic<bool> g_loggedOptionDump{false};
 void logLine(const std::string &line);
 
 using EglSwapBuffersFn = int (*)(void *, void *);
@@ -411,20 +409,37 @@ void chunkRadiusUpdateDetour(void *self, int requested, int extra) {
             }
         }
     }
-    if (g_origChunkRadiusUpdate) g_origChunkRadiusUpdate(self, requested, extra);
-}
-
-int getRenderDistanceDetour(void *self) {
-    const int original = g_origGetRenderDistance ? g_origGetRenderDistance(self) : 0;
-    const int rd = g_renderDistance.load(std::memory_order_relaxed);
-    if (rd <= 0) return original;
-    const int result = std::max(original, std::clamp(rd, 2, 64));
-    if (result != original && !g_loggedOptionRadius.exchange(true)) {
-        const auto line = fmt::format("option render distance: {}->{}", original, result);
-        if (g_logger) g_logger->info("{}", line);
-        logLine(line);
+    if (!g_loggedOptionDump.exchange(true) && self && (reinterpret_cast<std::uintptr_t>(self) & 7) == 0) {
+        auto *p = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(self) + 0x1f0);
+        if (p && (reinterpret_cast<std::uintptr_t>(p) & 7) == 0) {
+            auto *vt = *reinterpret_cast<void **>(p);
+            if (vt) {
+                using GetterFn = void *(*)(void *);
+                auto getter = reinterpret_cast<GetterFn>(
+                    *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(vt) + 0x570));
+                if (getter) {
+                    void *options = getter(p);
+                    if (options && (reinterpret_cast<std::uintptr_t>(options) & 7) == 0) {
+                        std::string dump;
+                        for (std::size_t off = 0; off < 0x600; off += 4) {
+                            const int v = *reinterpret_cast<int *>(
+                                reinterpret_cast<std::uintptr_t>(options) + off);
+                            if (v != 0) {
+                                dump += fmt::format("{:x}={} ", off, v);
+                                if (dump.size() > 2800) {
+                                    logLine("optdump " + dump);
+                                    dump.clear();
+                                }
+                            }
+                        }
+                        if (!dump.empty()) logLine("optdump " + dump);
+                        logLine(fmt::format("optptr 0x{:x}", reinterpret_cast<std::uintptr_t>(options)));
+                    }
+                }
+            }
+        }
     }
-    return result;
+    if (g_origChunkRadiusUpdate) g_origChunkRadiusUpdate(self, requested, extra);
 }
 
 void setupFogPlayerDetour(void *_this, void *screenContext, float a3) {
@@ -702,8 +717,6 @@ bool LeviBoostMod::installHooks() {
         sig::kChunkRadiusUpdatedCtor, sig::kMinecraftLibrary);
     const auto chunkRadiusUpdate =
         pl::memory::resolveSignature(sig::kChunkRadiusUpdate, sig::kMinecraftLibrary);
-    const auto getRenderDistance =
-        pl::memory::resolveSignature(sig::kGetRenderDistance, sig::kMinecraftLibrary);
 
     logger.info(
         "signatures: renderLevel={:#x} actorRender={:#x}{} isPlayer={:#x} camera={:#x} fog={:#x} "
@@ -831,22 +844,6 @@ bool LeviBoostMod::installHooks() {
         logLine("chunk radius server signature missing");
     }
 
-    if (getRenderDistance) {
-        mRenderDistanceGetterHook.emplace(reinterpret_cast<void *>(getRenderDistance),
-                                          reinterpret_cast<void *>(&getRenderDistanceDetour),
-                                          reinterpret_cast<void **>(&g_origGetRenderDistance));
-        if (!mRenderDistanceGetterHook->installed()) {
-            mRenderDistanceGetterHook.reset();
-            g_origGetRenderDistance = nullptr;
-            logger.warn("Failed to hook render distance getter");
-            logLine("render distance getter hook failed");
-        } else {
-            logLine("render distance getter hook installed");
-        }
-    } else {
-        logLine("render distance getter signature missing");
-    }
-
     // Optional: vsync override via the system EGL library.
     if (resolveEgl()) {
         mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
@@ -885,7 +882,6 @@ void LeviBoostMod::teardown() {
     mChunkRadiusHook.reset();
     mChunkRadiusUpdatedHook.reset();
     mChunkRadiusUpdateHook.reset();
-    mRenderDistanceGetterHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
@@ -895,7 +891,6 @@ void LeviBoostMod::teardown() {
     g_origRequestChunkRadiusCtor = nullptr;
     g_origChunkRadiusUpdatedCtor = nullptr;
     g_origChunkRadiusUpdate = nullptr;
-    g_origGetRenderDistance = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     g_cameraValid.store(false, std::memory_order_relaxed);
