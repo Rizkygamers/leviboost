@@ -47,6 +47,7 @@ class LeviBoostMod {
     std::optional<pl::memory::HookHandle> mChunkRadiusHook;
     std::optional<pl::memory::HookHandle> mChunkRadiusUpdatedHook;
     std::optional<pl::memory::HookHandle> mChunkRadiusUpdateHook;
+    std::optional<pl::memory::HookHandle> mMaxChunkRadiusHook;
     std::optional<pl::memory::HookHandle> mEglSwapHook;
 
     std::thread mWatcher;

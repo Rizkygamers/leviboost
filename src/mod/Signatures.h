@@ -72,6 +72,11 @@ inline constexpr std::string_view kChunkRadiusUpdate =
     "D5 A9 00 80 52 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 08 10 4D B9 01 2C "
     "0D B9";
 
+// Client-side max chunk radius getter used when requesting chunk radius.
+inline constexpr std::string_view kMaxChunkRadiusGetter =
+    "FD 7B BF A9 FD 03 00 91 00 60 46 F9 08 00 40 F9 08 55 42 F9 00 01 3F D6 "
+    "08 00 40 F9 08 35 40 F9 00 01 3F D6 FD 7B C1 A8 C0 03 5F D6";
+
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 
 } // namespace leviboost::sig
