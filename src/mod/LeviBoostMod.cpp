@@ -15,6 +15,7 @@
 
 #include "mod/GameOffsets.h"
 #include "mod/Signatures.h"
+#include "mod/FrameGen2x.h"
 
 #include <pl/Mod.hpp>
 #include <pl/memory/Signature.hpp>
@@ -79,8 +80,8 @@ int eglSwapBuffersDetour(void *display, void *surface) {
             logLine(fmt::format("vsync: swap interval 0 rc={} display=0x{:x}", rc,
                                 reinterpret_cast<std::uintptr_t>(display)));
     }
-    if (g_origEglSwapBuffers) return g_origEglSwapBuffers(display, surface);
-    return 0;
+    if (!g_origEglSwapBuffers) return 0;
+    return frameGenSwap(display, surface, g_origEglSwapBuffers);
 }
 
 std::atomic<bool> g_cameraValid{false};
@@ -391,8 +392,6 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
     if (g_origUpdatePlayerFromCamera)
         g_origUpdatePlayerFromCamera(camera, component, player);
 
-    if (!g_cullEnabled.load(std::memory_order_relaxed)) return;
-
     if (!g_playerValid.exchange(true)) {
         if (g_logger)
             g_logger->info("local player found at 0x{:x}", reinterpret_cast<std::uintptr_t>(player));
@@ -403,12 +402,15 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
     const char *source = nullptr;
     if (!computeForward(camera, player, forward, source)) {
         g_forwardValid.store(false, std::memory_order_relaxed);
+        frameGenUpdateCamera(false, 0.0f, 0.0f, 0.0f);
         if (!g_loggedForwardOff.exchange(true)) {
             if (g_logger) g_logger->warn("camera direction unavailable, backface culling stays off");
             logLine("backface off (no camera direction)");
         }
         return;
     }
+
+    frameGenUpdateCamera(true, forward.x, forward.y, forward.z);
 
     g_forwardX.store(forward.x, std::memory_order_relaxed);
     g_forwardY.store(forward.y, std::memory_order_relaxed);
@@ -489,9 +491,11 @@ bool LeviBoostMod::load() {
     g_logPath = (self.getDataDir() / "leviboost.log").string();
     logLine(fmt::format(
         "loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} disableVsync={} "
-        "logStats={})",
+        "logStats={} frameGen={})",
         self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance, mConfig.cullPlayers,
-        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats));
+        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats, mConfig.frameGen));
+
+    frameGenSetLog(&logLine);
 
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
@@ -544,6 +548,7 @@ void LeviBoostMod::publishConfig() {
     g_cullBehind.store(mConfig.cullBehind, std::memory_order_relaxed);
     g_disableVsync.store(mConfig.disableVsync, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
+    frameGenSetEnabled(mConfig.enabled && mConfig.frameGen);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
 }
 
@@ -689,6 +694,8 @@ void LeviBoostMod::teardown() {
     g_origUpdatePlayerFromCamera = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
+    frameGenSetEnabled(false);
+    frameGenUpdateCamera(false, 0.0f, 0.0f, 0.0f);
     g_cameraValid.store(false, std::memory_order_relaxed);
     g_playerValid.store(false, std::memory_order_relaxed);
     g_forwardValid.store(false, std::memory_order_relaxed);

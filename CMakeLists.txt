@@ -128,6 +128,7 @@ endif()
 add_library(${MOD_LIBRARY_NAME} SHARED
     src/main.cpp
     src/mod/Config.cpp
+    src/mod/FrameGen2x.cpp
     src/mod/LeviBoostMod.cpp
 )
 
@@ -152,8 +153,12 @@ target_link_options(${MOD_LIBRARY_NAME}
 )
 
 find_library(log-lib log REQUIRED)
+find_library(EGL-lib EGL REQUIRED)
+find_library(GLESv2-lib GLESv2 REQUIRED)
 target_link_libraries(${MOD_LIBRARY_NAME} PRIVATE
     ${log-lib}
+    ${EGL-lib}
+    ${GLESv2-lib}
     nlohmann_json::nlohmann_json
     Boost::pfr
     magic_enum::magic_enum

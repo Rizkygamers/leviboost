@@ -14,6 +14,7 @@ struct ModConfig {
     bool cullBehind = true;
     bool disableVsync = true;
     bool logStats = false;
+    bool frameGen = true;
 };
 
 nlohmann::json makeDefaultConfigJson();
@@ -50,6 +51,11 @@ template <> struct pl::config::Schema<leviboost::ModConfig> {
         if (name == "logStats")
             return {.title = "Log Stats",
                     .description = "Log how many entities are culled every few seconds."};
+        if (name == "frameGen")
+            return {.title = "Frame Gen (Single-Swap)",
+                    .description = "Smooth motion by presenting a synthesized in-between frame "
+                                   "inside the normal swap. Real render FPS is unchanged. May "
+                                   "add slight ghosting."};
         return {};
     }
 };
