@@ -202,7 +202,12 @@ constexpr const char *kVertexSource =
 // camera motion, skip screen-fixed UI (crosshair/hotbar) with a luma mask and
 // fade the blend on high-contrast edges so ghosting stays subtle.
 constexpr const char *kFragmentSource =
-    "precision mediump float; varying vec2 vUV;"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
+    "precision mediump float;\n"
+    "#endif\n"
+    "varying vec2 vUV;"
     "uniform sampler2D uPrev; uniform sampler2D uCurr;"
     "uniform vec2 uMotion; uniform float uPhase;"
     "uniform float uBlend; uniform float uHudProtect;"

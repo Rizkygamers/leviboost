@@ -48,16 +48,17 @@ inline constexpr std::string_view kUpdatePlayerFromCamera =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 "
     "? ? ? 52 F3 03 02 AA";
 
-// Camera turn delta application (camera, Vec2* delta). Patterns taken from
-// LeviFrameGen 2.0.0 (same 1.26.x target); optional, resolved fail-safe.
+// Camera turn delta application (camera, Vec2* delta). Same three fallback
+// candidates as LeviFrameGen 2.0.0; on 1.26.70.3 the shorter alt resolves.
 inline constexpr std::string_view kApplyTurnDelta =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F3 03 00 AA "
     "F4 03 01 AA ? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9 ? ? ? F9";
-
-// Current camera FOV getter (camera) -> float degrees.
-inline constexpr std::string_view kGetFov =
+inline constexpr std::string_view kApplyTurnDeltaAlt1 =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F3 03 00 AA "
     "F4 03 01 AA";
+inline constexpr std::string_view kApplyTurnDeltaAlt2 =
+    "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 56 D0 3B D5 F3 03 00 AA F4 03 02 AA "
+    "? ? ? F9 F5 03 01 AA ? ? ? F8 ? ? ? 90";
 
 inline constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
 

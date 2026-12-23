@@ -8,9 +8,11 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <fmt/format.h>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "mod/GameOffsets.h"
@@ -19,6 +21,7 @@
 
 #include <pl/Mod.hpp>
 #include <pl/memory/Signature.hpp>
+#include <pl/memory/Vtable.hpp>
 
 namespace leviboost {
 namespace {
@@ -455,12 +458,19 @@ void applyTurnDeltaDetour(void *camera, void *deltaPtr) {
                 const float pmag = std::hypot(g_smoothPendX, g_smoothPendY);
                 float ox = 0.0f;
                 float oy = 0.0f;
-                if (pmag >= 0.025f) {
+                // Always emit a share of the pending turn (no deadzone freeze).
+                if (pmag > 1e-4f) {
                     const float alpha = std::clamp(0.55f + 0.08f * pmag, 0.55f, 1.0f);
                     ox = g_smoothPendX * alpha;
                     oy = g_smoothPendY * alpha;
                     g_smoothPendX -= ox;
                     g_smoothPendY -= oy;
+                    if (std::fabs(g_smoothPendX) < 1e-4f && std::fabs(g_smoothPendY) < 1e-4f) {
+                        ox += g_smoothPendX;
+                        oy += g_smoothPendY;
+                        g_smoothPendX = 0.0f;
+                        g_smoothPendY = 0.0f;
+                    }
                 }
                 d[0] = ox;
                 d[1] = oy;
@@ -715,25 +725,38 @@ bool LeviBoostMod::installHooks() {
     }
 
     // Optional: camera turn smoothing and FOV tracking for frame synthesis.
-    const auto applyTurnDelta =
-        pl::memory::resolveSignature(sig::kApplyTurnDelta, sig::kMinecraftLibrary);
-    if (applyTurnDelta) {
-        mApplyTurnDeltaHook.emplace(reinterpret_cast<void *>(applyTurnDelta),
-                                    reinterpret_cast<void *>(&applyTurnDeltaDetour),
-                                    reinterpret_cast<void **>(&g_origApplyTurnDelta));
-        if (mApplyTurnDeltaHook->installed()) {
-            logger.info("camera turn smoothing hook installed");
-            logLine("camera smoothing hook installed");
-        } else {
-            mApplyTurnDeltaHook.reset();
-            g_origApplyTurnDelta = nullptr;
-            logger.warn("Failed to hook ApplyTurnDelta, camera smoothing stays off");
+    {
+        uintptr_t applyTurnDelta = 0;
+        int cand = -1;
+        const std::string_view candidates[] = {sig::kApplyTurnDelta, sig::kApplyTurnDeltaAlt1,
+                                               sig::kApplyTurnDeltaAlt2};
+        for (std::size_t i = 0; i < std::size(candidates); ++i) {
+            applyTurnDelta = pl::memory::resolveSignature(candidates[i], sig::kMinecraftLibrary);
+            if (applyTurnDelta) {
+                cand = static_cast<int>(i);
+                break;
+            }
         }
-    } else {
-        logger.warn("ApplyTurnDelta signature missing, camera smoothing stays off");
+        if (applyTurnDelta) {
+            mApplyTurnDeltaHook.emplace(reinterpret_cast<void *>(applyTurnDelta),
+                                        reinterpret_cast<void *>(&applyTurnDeltaDetour),
+                                        reinterpret_cast<void **>(&g_origApplyTurnDelta));
+            if (mApplyTurnDeltaHook->installed()) {
+                logger.info("camera turn smoothing hook installed (candidate {})", cand);
+                logLine(fmt::format("camera smoothing hook installed candidate={}", cand));
+            } else {
+                mApplyTurnDeltaHook.reset();
+                g_origApplyTurnDelta = nullptr;
+                logger.warn("Failed to hook ApplyTurnDelta, camera smoothing stays off");
+                logLine("camera smoothing hook failed");
+            }
+        } else {
+            logger.warn("ApplyTurnDelta signature missing, camera smoothing stays off");
+            logLine("camera smoothing signature missing");
+        }
     }
 
-    const auto getFov = pl::memory::resolveSignature(sig::kGetFov, sig::kMinecraftLibrary);
+    const auto getFov = pl::memory::resolveVtableFunction("9CameraAPI", 7, sig::kMinecraftLibrary);
     if (getFov) {
         mGetFovHook.emplace(reinterpret_cast<void *>(getFov),
                             reinterpret_cast<void *>(&getFovDetour),
@@ -745,9 +768,11 @@ bool LeviBoostMod::installHooks() {
             mGetFovHook.reset();
             g_origGetFov = nullptr;
             logger.warn("Failed to hook GetFov, using default 70 degree FOV");
+            logLine("fov hook failed");
         }
     } else {
-        logger.warn("GetFov signature missing, using default 70 degree FOV");
+        logger.warn("CameraAPI::getFov missing, using default 70 degree FOV");
+        logLine("fov signature missing");
     }
 
     // Optional: vsync override via the system EGL library.
