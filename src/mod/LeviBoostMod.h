@@ -43,6 +43,8 @@ class LeviBoostMod {
     std::optional<pl::memory::HookHandle> mRenderLevelHook;
     std::optional<pl::memory::HookHandle> mActorRenderHook;
     std::optional<pl::memory::HookHandle> mUpdatePlayerCameraHook;
+    std::optional<pl::memory::HookHandle> mApplyTurnDeltaHook;
+    std::optional<pl::memory::HookHandle> mGetFovHook;
     std::optional<pl::memory::HookHandle> mEglSwapHook;
 
     std::thread mWatcher;

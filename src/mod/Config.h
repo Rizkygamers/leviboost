@@ -15,6 +15,7 @@ struct ModConfig {
     bool disableVsync = true;
     bool logStats = false;
     bool frameGen = true;
+    bool cameraSmooth = true;
 };
 
 nlohmann::json makeDefaultConfigJson();
@@ -56,6 +57,10 @@ template <> struct pl::config::Schema<leviboost::ModConfig> {
                     .description = "Smooth motion by presenting a synthesized in-between frame "
                                    "inside the normal swap. Real render FPS is unchanged. May "
                                    "add slight ghosting."};
+        if (name == "cameraSmooth")
+            return {.title = "Camera Smoothing",
+                    .description = "Spreads slow camera turns over a couple of frames while "
+                                   "keeping fast flicks instant. May add a tiny input delay."};
         return {};
     }
 };

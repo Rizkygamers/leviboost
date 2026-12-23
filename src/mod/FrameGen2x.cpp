@@ -15,7 +15,6 @@ namespace leviboost {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr float kFovY = 70.0f * kPi / 180.0f;
 constexpr float kSceneCutRadians = 0.73f; // ~42 deg, same as LeviFrameGen
 constexpr float kMaxMotionUv = 0.20f;
 constexpr float kPhase = 0.5f;
@@ -31,6 +30,7 @@ std::atomic<bool> g_cameraValid{false};
 std::atomic<float> g_camFx{0.0f};
 std::atomic<float> g_camFy{0.0f};
 std::atomic<float> g_camFz{0.0f};
+std::atomic<float> g_fovDeg{70.0f};
 std::atomic<bool> g_failed{false};
 std::atomic<bool> g_loggedActive{false};
 
@@ -389,6 +389,11 @@ void frameGenUpdateCamera(bool valid, float x, float y, float z) {
     g_cameraValid.store(true, std::memory_order_relaxed);
 }
 
+void frameGenSetFov(float degrees) {
+    if (std::isfinite(degrees) && degrees >= 5.0f && degrees <= 175.0f)
+        g_fovDeg.store(degrees, std::memory_order_relaxed);
+}
+
 int frameGenSwap(void *display, void *surface, SwapBuffersFn swapBuffers) {
     if (!swapBuffers) return 0;
     const std::lock_guard lock(g_swapMutex);
@@ -441,7 +446,8 @@ int frameGenSwap(void *display, void *surface, SwapBuffersFn swapBuffers) {
             sceneCut = true;
         } else {
             // Content displacement in UV space for the full frame interval.
-            const float tanY = std::tan(kFovY * 0.5f);
+            const float tanY =
+                std::tan(g_fovDeg.load(std::memory_order_relaxed) * 0.5f * kPi / 180.0f);
             const float tanX = tanY * (static_cast<float>(w) / static_cast<float>(h));
             motionX = -dyaw / (2.0f * tanX);
             motionY = -dpitch / (2.0f * tanY);

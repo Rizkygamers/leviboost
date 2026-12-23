@@ -28,6 +28,8 @@ using ActorRenderFn = void (*)(void *self, void *renderContext, void *actor, voi
                                void *rotation, void *extra, int flag);
 using ActorIsPlayerFn = bool (*)(void *actor);
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *component, void *player);
+using ApplyTurnDeltaFn = void (*)(void *camera, void *delta);
+using GetFovFn = float (*)(void *camera);
 
 struct Vec3f {
     float x;
@@ -44,12 +46,15 @@ RenderLevelFn g_origRenderLevel = nullptr;
 ActorRenderFn g_origActorRender = nullptr;
 ActorIsPlayerFn g_actorIsPlayer = nullptr;
 UpdatePlayerFromCameraFn g_origUpdatePlayerFromCamera = nullptr;
+ApplyTurnDeltaFn g_origApplyTurnDelta = nullptr;
+GetFovFn g_origGetFov = nullptr;
 
 std::atomic<bool> g_cullEnabled{false};
 std::atomic<bool> g_cullPlayers{false};
 std::atomic<bool> g_cullBehind{true};
 std::atomic<bool> g_disableVsync{false};
 std::atomic<bool> g_logStats{false};
+std::atomic<bool> g_cameraSmooth{false};
 std::atomic<int> g_capBlocks{64};
 void logLine(const std::string &line);
 
@@ -425,6 +430,53 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
     }
 }
 
+std::mutex g_smoothMutex;
+float g_smoothPendX = 0.0f;
+float g_smoothPendY = 0.0f;
+
+// Spreads slow camera turns over the next call/frame while keeping fast flicks
+// instant. Total rotation is preserved (pending is carried, not dropped).
+void applyTurnDeltaDetour(void *camera, void *deltaPtr) {
+    if (deltaPtr && g_cameraSmooth.load(std::memory_order_relaxed)) {
+        float *d = reinterpret_cast<float *>(deltaPtr);
+        const float dx = d[0];
+        const float dy = d[1];
+        if (std::isfinite(dx) && std::isfinite(dy)) {
+            const float mag = std::hypot(dx, dy);
+            if (mag > 75.0f) {
+                // Single-event jump glitch: pass through and drop the backlog.
+                const std::lock_guard lock(g_smoothMutex);
+                g_smoothPendX = 0.0f;
+                g_smoothPendY = 0.0f;
+            } else {
+                const std::lock_guard lock(g_smoothMutex);
+                g_smoothPendX += dx;
+                g_smoothPendY += dy;
+                const float pmag = std::hypot(g_smoothPendX, g_smoothPendY);
+                float ox = 0.0f;
+                float oy = 0.0f;
+                if (pmag >= 0.025f) {
+                    const float alpha = std::clamp(0.55f + 0.08f * pmag, 0.55f, 1.0f);
+                    ox = g_smoothPendX * alpha;
+                    oy = g_smoothPendY * alpha;
+                    g_smoothPendX -= ox;
+                    g_smoothPendY -= oy;
+                }
+                d[0] = ox;
+                d[1] = oy;
+            }
+        }
+    }
+    if (g_origApplyTurnDelta) g_origApplyTurnDelta(camera, deltaPtr);
+}
+
+float getFovDetour(void *camera) {
+    if (!g_origGetFov) return 70.0f;
+    const float fov = g_origGetFov(camera);
+    frameGenSetFov(fov);
+    return fov;
+}
+
 void actorRenderDetour(void *self, void *renderContext, void *actor, void *position, void *rotation,
                        void *extra, int flag) {
     g_calls.fetch_add(1, std::memory_order_relaxed);
@@ -491,9 +543,10 @@ bool LeviBoostMod::load() {
     g_logPath = (self.getDataDir() / "leviboost.log").string();
     logLine(fmt::format(
         "loaded {} {} (enabled={} distance={} cullPlayers={} cullBehind={} disableVsync={} "
-        "logStats={} frameGen={})",
+        "logStats={} frameGen={} cameraSmooth={})",
         self.getName(), self.getVersion(), mConfig.enabled, mConfig.distance, mConfig.cullPlayers,
-        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats, mConfig.frameGen));
+        mConfig.cullBehind, mConfig.disableVsync, mConfig.logStats, mConfig.frameGen,
+        mConfig.cameraSmooth));
 
     frameGenSetLog(&logLine);
 
@@ -522,6 +575,7 @@ bool LeviBoostMod::enable() {
 bool LeviBoostMod::disable() {
     getSelf().getLogger().debug("Disabling...");
     g_cullEnabled.store(false, std::memory_order_relaxed);
+    g_cameraSmooth.store(false, std::memory_order_relaxed);
     stopWatcher();
     teardown();
     return true;
@@ -530,6 +584,7 @@ bool LeviBoostMod::disable() {
 bool LeviBoostMod::unload() {
     getSelf().getLogger().debug("Unloading...");
     g_cullEnabled.store(false, std::memory_order_relaxed);
+    g_cameraSmooth.store(false, std::memory_order_relaxed);
     stopWatcher();
     teardown();
     logLine("unloaded");
@@ -548,6 +603,12 @@ void LeviBoostMod::publishConfig() {
     g_cullBehind.store(mConfig.cullBehind, std::memory_order_relaxed);
     g_disableVsync.store(mConfig.disableVsync, std::memory_order_relaxed);
     g_logStats.store(mConfig.logStats, std::memory_order_relaxed);
+    g_cameraSmooth.store(mConfig.enabled && mConfig.cameraSmooth, std::memory_order_relaxed);
+    if (!mConfig.enabled || !mConfig.cameraSmooth) {
+        const std::lock_guard lock(g_smoothMutex);
+        g_smoothPendX = 0.0f;
+        g_smoothPendY = 0.0f;
+    }
     frameGenSetEnabled(mConfig.enabled && mConfig.frameGen);
     g_capBlocks.store(std::clamp(mConfig.distance, 16, 192), std::memory_order_relaxed);
 }
@@ -653,6 +714,42 @@ bool LeviBoostMod::installHooks() {
         logger.warn("UpdatePlayerFromCamera signature missing, backface culling stays off");
     }
 
+    // Optional: camera turn smoothing and FOV tracking for frame synthesis.
+    const auto applyTurnDelta =
+        pl::memory::resolveSignature(sig::kApplyTurnDelta, sig::kMinecraftLibrary);
+    if (applyTurnDelta) {
+        mApplyTurnDeltaHook.emplace(reinterpret_cast<void *>(applyTurnDelta),
+                                    reinterpret_cast<void *>(&applyTurnDeltaDetour),
+                                    reinterpret_cast<void **>(&g_origApplyTurnDelta));
+        if (mApplyTurnDeltaHook->installed()) {
+            logger.info("camera turn smoothing hook installed");
+            logLine("camera smoothing hook installed");
+        } else {
+            mApplyTurnDeltaHook.reset();
+            g_origApplyTurnDelta = nullptr;
+            logger.warn("Failed to hook ApplyTurnDelta, camera smoothing stays off");
+        }
+    } else {
+        logger.warn("ApplyTurnDelta signature missing, camera smoothing stays off");
+    }
+
+    const auto getFov = pl::memory::resolveSignature(sig::kGetFov, sig::kMinecraftLibrary);
+    if (getFov) {
+        mGetFovHook.emplace(reinterpret_cast<void *>(getFov),
+                            reinterpret_cast<void *>(&getFovDetour),
+                            reinterpret_cast<void **>(&g_origGetFov));
+        if (mGetFovHook->installed()) {
+            logger.info("FOV hook installed");
+            logLine("fov hook installed");
+        } else {
+            mGetFovHook.reset();
+            g_origGetFov = nullptr;
+            logger.warn("Failed to hook GetFov, using default 70 degree FOV");
+        }
+    } else {
+        logger.warn("GetFov signature missing, using default 70 degree FOV");
+    }
+
     // Optional: vsync override via the system EGL library.
     if (resolveEgl()) {
         mEglSwapHook.emplace(reinterpret_cast<void *>(g_eglSwapBuffers),
@@ -686,16 +783,25 @@ bool LeviBoostMod::installHooks() {
 void LeviBoostMod::teardown() {
     const std::lock_guard lock(mInstallMutex);
     mEglSwapHook.reset();
+    mGetFovHook.reset();
+    mApplyTurnDeltaHook.reset();
     mUpdatePlayerCameraHook.reset();
     mActorRenderHook.reset();
     mRenderLevelHook.reset();
     mInstalled.store(false, std::memory_order_release);
     g_origEglSwapBuffers = nullptr;
     g_origUpdatePlayerFromCamera = nullptr;
+    g_origApplyTurnDelta = nullptr;
+    g_origGetFov = nullptr;
     g_origActorRender = nullptr;
     g_origRenderLevel = nullptr;
     frameGenSetEnabled(false);
     frameGenUpdateCamera(false, 0.0f, 0.0f, 0.0f);
+    {
+        const std::lock_guard smoothLock(g_smoothMutex);
+        g_smoothPendX = 0.0f;
+        g_smoothPendY = 0.0f;
+    }
     g_cameraValid.store(false, std::memory_order_relaxed);
     g_playerValid.store(false, std::memory_order_relaxed);
     g_forwardValid.store(false, std::memory_order_relaxed);

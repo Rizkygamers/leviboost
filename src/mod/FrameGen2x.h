@@ -15,6 +15,9 @@ void frameGenSetEnabled(bool enabled);
 // Called from the camera hook with the current look direction.
 void frameGenUpdateCamera(bool valid, float x, float y, float z);
 
+// Updates the vertical FOV (degrees) used to scale camera motion.
+void frameGenSetFov(float degrees);
+
 // Called instead of eglSwapBuffers. When enabled, rewrites the backbuffer with
 // a synthesized in-between frame and presents it once (no extra swap, so no
 // SurfaceFlinger judder). Returns the swap result.
